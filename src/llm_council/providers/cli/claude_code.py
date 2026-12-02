@@ -52,6 +52,10 @@ _ENV_ALLOWLIST = {
     "USERPROFILE",
     "APPDATA",
     "LOCALAPPDATA",
+    # Windows: the native (Bun) binary refuses network use without it; dict(os.environ)
+    # upper-cases keys there.
+    "SYSTEMROOT",
+    "SystemRoot",
     "CLAUDE_CONFIG_DIR",
     "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -65,6 +69,78 @@ _ENV_ALLOWLIST = {
     "ANTHROPIC_VERTEX_BASE_URL",
 }
 _SECRET_KEYS = {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}
+_OFFICIAL_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+_WINDOWS_POLICY_REGISTRY_KEY = r"SOFTWARE\Policies\ClaudeCode"
+_POLICY_NAMES = ("managed-settings.json", "managed-settings.d", "managed-mcp.json")
+
+
+def _windows_system_policy_dirs() -> list[Path]:
+    """Machine-wide policy directories. Docs: Program Files; ProgramData is legacy
+    (unread since 2.1.75) but rejected too, as the CLI version is unknown here."""
+    roots = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMW6432"), r"C:\Program Files"]
+    data = [os.environ.get("PROGRAMDATA"), r"C:\ProgramData"]
+    dirs = [Path(root) / "ClaudeCode" for root in (*roots, *data) if root]
+    return list(dict.fromkeys(dirs))
+
+
+def _windows_policy_registry_present() -> bool:
+    import winreg
+
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                key = winreg.OpenKey(hive, _WINDOWS_POLICY_REGISTRY_KEY, 0, winreg.KEY_READ | view)
+            except FileNotFoundError:
+                continue
+            winreg.CloseKey(key)
+            return True
+    return False
+
+
+def _windows_policy_present(environment: dict[str, str]) -> bool:
+    explicit = environment.get("CLAUDE_CONFIG_DIR")
+    home = environment.get("USERPROFILE") or Path.home()  # RuntimeError if undeterminable
+    config = Path(explicit) if explicit else Path(home) / ".claude"
+    if not config.is_absolute():
+        raise RuntimeError("relative auth discovery root")
+    paths = [config / name for name in (*_POLICY_NAMES, "remote-settings.json")]
+    paths.extend(_windows_system_policy_dirs())
+    for path in paths:
+        try:
+            path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        return True
+    return _windows_policy_registry_present()
+
+
+def _assert_unmanaged_windows(environment: dict[str, str]) -> None:
+    """Presence of any Claude Code policy source is rejected; policy is never interpreted.
+
+    Sources follow the public managed-settings docs (file locations and the
+    HKLM/HKCU Software Policies ClaudeCode registry key). Unlike the POSIX branch they
+    are not pinned to a native-binary audit. Remote server-managed policy stays unverified.
+    """
+    try:
+        present = _windows_policy_present(environment)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(
+            "Claude unsupported isolation: managed-policy state could not be verified"
+        ) from exc
+    if present:
+        raise RuntimeError("Claude unsupported isolation: managed-policy configuration present")
+
+
+def _windows_native_cli(path: str | None) -> str | None:
+    """Return a launchable claude.exe. A .cmd/.bat shim would route arguments, including
+    the system prompt, through cmd.exe parsing, so map the npm shim to its sibling exe."""
+    if not path or not path.lower().endswith((".cmd", ".bat")):
+        return path
+    exe = (
+        Path(path).parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+    )
+    # No exe beside the shim: treat as not found rather than launch it through cmd.exe.
+    return str(exe) if exe.is_file() else None
 
 
 @contextlib.contextmanager
@@ -157,6 +233,8 @@ class ClaudeCodeCLIProvider(ProviderAdapter):
         timeout: int = 120,
     ) -> None:
         self._cli_path = selected_cli_path(cli_path, "claude")
+        if sys.platform == "win32":
+            self._cli_path = _windows_native_cli(self._cli_path)
         self._default_model = default_model or DEFAULT_MODEL
         self._timeout = timeout
 
@@ -224,7 +302,10 @@ class ClaudeCodeCLIProvider(ProviderAdapter):
             return "api_key"
         if token:
             return "oauth_token"
-        if environment.get("ANTHROPIC_BASE_URL"):
+        base_url = environment.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/").lower()
+        # The official endpoint is what an unset variable already means; some hosts
+        # (the Claude desktop app) export it explicitly. Any other value is a gateway.
+        if base_url and base_url != _OFFICIAL_ANTHROPIC_BASE_URL:
             raise ValueError("Claude unsupported subscription gateway auth source")
         return "subscription"
 
@@ -233,6 +314,9 @@ class ClaudeCodeCLIProvider(ProviderAdapter):
         # Presence is enough to reject: never interpret, disable, or shadow policy.
         # Source paths are pinned by the 2.1.288 native implementation. Remote
         # server-only policy and changes after this snapshot remain unverified.
+        if sys.platform == "win32":
+            _assert_unmanaged_windows(environment)
+            return
         if sys.platform not in ("darwin", "linux"):
             raise RuntimeError(
                 "Claude unsupported isolation: managed-policy discovery unverified on this platform"
@@ -314,6 +398,8 @@ class ClaudeCodeCLIProvider(ProviderAdapter):
         env.update(
             {
                 "TMPDIR": scratch,
+                "TEMP": scratch,
+                "TMP": scratch,
                 "DISABLE_AUTOUPDATER": "1",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             }
@@ -391,7 +477,8 @@ class ClaudeCodeCLIProvider(ProviderAdapter):
         completion: asyncio.Future[Any] | None = None
         help_reader = None
         terminal_master = terminal_slave = None
-        if capture_help:
+        # Windows has no pty/add_reader on the proactor loop: read help from a plain pipe.
+        if capture_help and sys.platform != "win32":
             try:
                 try:
                     terminal_master, terminal_slave = os.openpty()
@@ -409,11 +496,11 @@ class ClaudeCodeCLIProvider(ProviderAdapter):
             asyncio.create_subprocess_exec(
                 *cmd,
                 stdin=asyncio.subprocess.PIPE,
-                stdout=terminal_slave if capture_help else asyncio.subprocess.PIPE,
+                stdout=terminal_slave if terminal_slave is not None else asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
                 cwd=cwd,
-                start_new_session=True,
+                start_new_session=os.name != "nt",
             )
         )
         try:
@@ -461,8 +548,8 @@ class ClaudeCodeCLIProvider(ProviderAdapter):
             if help_reader is not None:
                 captured = help_reader.result()
                 stdout = captured if stdout is None else stdout
-                if len(stdout) > _MAX_HELP_BYTES:
-                    raise RuntimeError("Claude Code help output exceeds capture limit")
+            if capture_help and len(stdout) > _MAX_HELP_BYTES:
+                raise RuntimeError("Claude Code help output exceeds capture limit")
             return proc.returncode, stdout, stderr
         except asyncio.TimeoutError as exc:
             raise RuntimeError("Claude Code timed out within the request deadline") from exc

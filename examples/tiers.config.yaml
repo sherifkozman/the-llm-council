@@ -1,0 +1,13 @@
+# Copy to ~/.config/llm-council/config.yaml (merge into any existing file).
+#
+# Each tier maps a provider to ONE model; the engine runs one model per provider.
+#   council run drafter --mode arch --tier complex ...
+#   council run drafter --mode arch --tier claude=complex,antigravity-cli=general ...
+# Model IDs must be ones your accounts offer (check `agy models`); these are examples.
+tiers:
+  complex:
+    claude: claude-opus-5-5
+    antigravity-cli: gemini-4-neon-high
+  general:
+    claude: claude-sonnet-5-5
+    antigravity-cli: gemini-4-hydrogen-medium

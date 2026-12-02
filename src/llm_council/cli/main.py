@@ -396,6 +396,40 @@ def _result_diagnostics(result: Any) -> dict[str, Any]:
     return {key: _safe_diagnostic(value) for key, value in diagnostics.items()}
 
 
+def _resolve_tiers(spec: str, config: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Expand ``--tier`` into aligned provider and model lists from the config ``tiers:``.
+
+    ``complex`` takes every provider's model from that tier; ``claude=complex`` takes only
+    that provider from it, so tiers mix per provider (``claude=complex,agy=general``).
+    The engine runs one model per provider, so a provider may be selected only once.
+    """
+    tiers = config.get("tiers")
+    if not isinstance(tiers, dict) or not tiers:
+        raise ValueError("--tier needs a 'tiers:' section in the Council config file")
+    chosen: dict[str, str] = {}
+    for part in (p.strip() for p in spec.split(",") if p.strip()):
+        only, has_only, name = part.rpartition("=")
+        tier = tiers.get(name)
+        if not isinstance(tier, dict) or not tier:
+            raise ValueError(f"Unknown tier '{name}'. Defined tiers: {', '.join(map(str, tiers))}")
+        if has_only and only not in tier:
+            raise ValueError(f"Tier '{name}' has no model for provider '{only}'")
+        for provider, model in tier.items():
+            if has_only and provider != only:
+                continue
+            if not isinstance(provider, str) or not isinstance(model, str) or not model.strip():
+                raise ValueError(f"Tier '{name}' must map provider names to model ID strings")
+            if provider in chosen:
+                raise ValueError(
+                    f"Provider '{provider}' selected twice by --tier; "
+                    "use provider=tier to pick one tier per provider"
+                )
+            chosen[provider] = model.strip()
+    if not chosen:
+        raise ValueError("--tier selected no providers")
+    return list(chosen), list(chosen.values())
+
+
 def _parse_models(models: str | None, providers: list[str]) -> list[str] | None:
     from llm_council.providers.registry import resolve_provider_name
 
@@ -699,6 +733,14 @@ def run(
         str | None,
         typer.Option("--models", "-m", help="Comma-separated model IDs for multi-model council"),
     ] = None,
+    tier: Annotated[
+        str | None,
+        typer.Option(
+            "--tier",
+            help="Named model tier(s) from config 'tiers:' (e.g. complex, or claude=complex,"
+            "antigravity-cli=general); excludes --providers/--models",
+        ),
+    ] = None,
     no_artifacts: Annotated[
         bool,
         typer.Option("--no-artifacts", help="Disable artifact storage"),
@@ -912,6 +954,12 @@ def run(
             f"[yellow]Warning:[/yellow] '{subagent}' is deprecated. "
             f"Use '{resolved_agent}' instead. (Will be removed in v1.0)",
         )
+
+    if tier:
+        if providers or models:
+            raise ValueError("--tier cannot be combined with --providers or --models")
+        tier_providers, tier_models = _resolve_tiers(tier, _load_config())
+        providers, models = ",".join(tier_providers), ",".join(tier_models)
 
     # Build provider list
     if providers:
