@@ -66,6 +66,8 @@ class CouncilConfig(BaseModel):
         le=3600,
         description="Timeout per provider attempt in seconds (max 60 min)",
     )
+    max_provider_calls: int | None = Field(default=None, ge=1)
+    overall_timeout: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     max_retries: int = Field(
         default=3,
         ge=1,

@@ -178,3 +178,11 @@ def event_loop():
     loop = asyncio.new_event_loop()
     yield loop
     loop.close()
+
+
+@pytest.fixture
+def legacy_codex_feed(monkeypatch):
+    """Keep historical unsigned fixtures independent of release trust roots."""
+    from llm_council.providers.cli import _codex_signed
+
+    monkeypatch.setattr(_codex_signed, "KEYS", ())

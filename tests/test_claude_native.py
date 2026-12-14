@@ -35,6 +35,8 @@ from llm_council.providers.cli import claude_code
 from llm_council.providers.compiler import compile_request_for_provider
 
 _BINARIES = {
+    "4874591dc39bff1188921b82cbeb8a44e3a33b0f92c888b3d43639b9344101f7": "2.1.331 (Claude Code)",
+    "75b51a9f6ec341865954479a8ea2096e4831222816712b51bb32ace1ee45657f": "2.1.337 (Claude Code)",
     # Test-only inventory for contained native proofs, not product admission.
     "bbe93063f7a0879a1021b2891e5c9354e5b3b98433e32efe6750f7710afed750": "2.1.288 (Claude Code)",
     "03d66745e3bb69ec727d66023696f3820bc0a00a8a5ba725eb6706d0c67cbe69": "2.1.289 (Claude Code)",
@@ -440,7 +442,7 @@ async def _prove_marker_write_allowed(harness):
         await asyncio.wait_for(proc.wait(), 2)
 
 
-def _assert_capture(harness, route, effort):
+def _assert_capture(harness, route, effort, model="claude-opus-5"):
     captured = harness["server"].requests
     assert captured, "Native CLI never reached the loopback server"
     for request in captured:
@@ -453,7 +455,7 @@ def _assert_capture(harness, route, effort):
             assert headers.get("authorization") == f"Bearer {_OAUTH_TOKEN}"
             assert "x-api-key" not in headers
         body = request["body"]
-        assert body["model"] == "claude-opus-5"
+        assert body["model"] == model
         assert body["tools"] == []
         assert body["output_config"]["effort"] == effort
         assert body["thinking"]["type"] == "adaptive"
@@ -501,9 +503,10 @@ def _assert_capture(harness, route, effort):
 
 @_NATIVE
 @pytest.mark.parametrize("route", ["api", "oauth"])
+@pytest.mark.parametrize("model", ["claude-opus-5", "claude-opus-5-5"])
 @pytest.mark.parametrize("effort", ["high", "low"])
 async def test_native_claude_through_adapter_request_and_hostile_settings(
-    native_harness, route, effort
+    native_harness, route, effort, model
 ):
     harness = native_harness
     await _prove_marker_write_allowed(harness)
@@ -519,7 +522,7 @@ async def test_native_claude_through_adapter_request_and_hostile_settings(
     compiled = compile_request_for_provider(
         "claude",
         GenerateRequest(
-            model="claude-opus-5",
+            model=model,
             timeout_seconds=20,
             reasoning=ReasoningConfig(
                 enabled=True, effort=effort, budget_tokens=16384, thinking_level="high"
@@ -537,7 +540,7 @@ async def test_native_claude_through_adapter_request_and_hostile_settings(
     assert terminal["type"] == "result" and terminal["subtype"] == "success"
     assert terminal["is_error"] is False
     assert all(proc.returncode == 0 for proc in harness["processes"])
-    _assert_capture(harness, route, effort)
+    _assert_capture(harness, route, effort, model)
 
 
 @_NATIVE

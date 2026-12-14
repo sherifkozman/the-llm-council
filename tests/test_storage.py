@@ -1,5 +1,6 @@
 """Tests for artifact storage and summarization."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -255,8 +256,9 @@ class TestArtifactStore:
         artifacts = store.get_run_artifacts(run.run_id)
         assert artifacts == []
 
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX process liveness")
     def test_cleanup_stale_runs(self, tmp_path):
-        """Test that stale runs are marked as timed_out."""
+        """An expired lease with no owner marks the run interrupted."""
         import sqlite3
         from datetime import datetime, timedelta, timezone
 
@@ -271,7 +273,7 @@ class TestArtifactStore:
 
         with sqlite3.connect(store.db_path) as conn:
             conn.execute(
-                "UPDATE runs SET created_at = ? WHERE run_id = ?",
+                "UPDATE run_owners SET heartbeat = ?, pid = 2147483646 WHERE run_id = ?",
                 (old_time, run.run_id),
             )
             conn.commit()
@@ -284,7 +286,7 @@ class TestArtifactStore:
         with sqlite3.connect(store.db_path) as conn:
             cursor = conn.execute("SELECT status FROM runs WHERE run_id = ?", (run.run_id,))
             status = cursor.fetchone()[0]
-        assert status == "timed_out"
+        assert status == "interrupted"
 
     def test_cleanup_stale_runs_ignores_completed(self, tmp_path):
         """Test that completed runs are not affected by cleanup."""
@@ -442,3 +444,27 @@ class TestSummarizeForContext:
         content = "Large content line\n" * 1000
         result = summarize_for_context(content, SummaryTier.GIST, threshold_tokens=50)
         assert len(result) < len(content)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process liveness")
+def test_lease_recovery_respects_live_owners_and_history(tmp_path):
+    import sqlite3
+
+    store = ArtifactStore(artifact_dir=tmp_path / "a", db_path=tmp_path / "l.db")
+    ids = [store.create_run("test", "fixture").run_id for _ in range(4)]
+    old = "2000-01-01T00:00:00+00:00"
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("UPDATE runs SET created_at=?", (old,))
+        db.execute("UPDATE run_owners SET heartbeat=?", (old,))
+        db.execute("DELETE FROM run_owners WHERE run_id=?", (ids[0],))
+        db.execute("UPDATE run_owners SET pid=2147483646 WHERE run_id=?", (ids[2],))
+    store.heartbeat(ids[3])
+    store.create_run("test", "next")
+    assert store.complete_run(ids[2]) is False
+    with sqlite3.connect(store.db_path) as db:
+        rows = dict(db.execute("SELECT run_id,status FROM runs"))
+        assert [rows[i] for i in ids] == ["running", "running", "interrupted", "running"]
+        assert (
+            db.execute("SELECT heartbeat FROM run_owners WHERE run_id=?", (ids[3],)).fetchone()[0]
+            != old
+        )

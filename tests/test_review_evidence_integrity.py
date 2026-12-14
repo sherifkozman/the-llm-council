@@ -113,11 +113,12 @@ def large_python_context():
 
 
 @pytest.mark.asyncio
-async def test_large_python_review_keeps_drafts_when_critique_is_skipped():
+async def test_large_python_review_keeps_drafts_when_critique_is_skipped(monkeypatch):
     providers = {name: ReviewProvider() for name in ("codex", "claude")}
-    result = await orchestrator(providers, system_context=large_python_context()).run(
-        "Review supplied source files for retry defects.", "critic"
-    )
+    orch = orchestrator(providers, system_context=large_python_context())
+    # Keep the original whole-file regression independent of default draft splitting.
+    monkeypatch.setattr(orch, "_draft_chunk_plan", lambda *args: None)
+    result = await orch.run("Review supplied source files for retry defects.", "critic")
     synthesis = [
         r
         for p in providers.values()
@@ -125,6 +126,7 @@ async def test_large_python_review_keeps_drafts_when_critique_is_skipped():
         if r.messages[0].content.startswith("You are the synthesizer")
     ]
     assert synthesis
+    assert result.execution_plan["execution_summary"]["phase_stops"]["critique"] == "input_budget"
     assert not result.critique  # The triggering whole-file/no-critique combination.
     assert all("DRAFT_SENTINEL" in r.messages[1].content for r in synthesis)
     assert result.success, result.validation_errors
@@ -325,3 +327,23 @@ def test_exception_diagnostics_terminate_on_cyclic_causes():
     error = OnceRenderedError("provider failure")
     error.__cause__ = error
     assert orch._format_exception_chain(error) == "provider failure"
+
+
+def test_long_single_section_preserves_all_text():
+    orch = orchestrator({"vertex-ai": ReviewProvider()})
+    text = "start " + "x" * 10000 + " end  "
+    parts = orch._split_large_context_block("large.py", text, 4000)
+    assert len(parts) > 2 and max(len(p) for _, p in parts) <= 4000
+    assert "".join(p for _, p in parts) == text
+
+
+@pytest.mark.asyncio
+async def test_summary_retains_missing_vote_and_client(monkeypatch):
+    monkeypatch.setenv("LLM_COUNCIL_CALLER", "claude")
+    provider = ReviewProvider(GenerateResponse(text="", finish_reason="length"))
+    result = await orchestrator({"openrouter": provider}).run("Review.", "critic")
+    summary = result.execution_plan["execution_summary"]
+    assert summary["drafts_received"] == 0 and summary["drafts_requested"] == 1
+    assert summary["caller"] == "claude"
+    assert summary["stop_reason"] == "no_drafts"
+    assert result.execution_plan["provider_attempts"][0]["duration_ms"] >= 0

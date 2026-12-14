@@ -304,6 +304,10 @@ class ArtifactStore:
             )
         """)
 
+        cursor.execute("""CREATE TABLE IF NOT EXISTS run_owners (
+            run_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, heartbeat TEXT NOT NULL
+        )""")
+
         # Artifacts table
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS artifacts (
@@ -379,8 +383,12 @@ class ArtifactStore:
         if not self.enabled:
             return run
 
+        self.cleanup_stale_runs()
         with self._get_conn() as conn:
             cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO run_owners VALUES (?,?,?)", (run.run_id, os.getpid(), run.created_at)
+            )
             cursor.execute(
                 """
                 INSERT INTO runs (run_id, wave_id, subagent, task_hash, status,
@@ -607,21 +615,24 @@ class ArtifactStore:
             for row in rows
         ]
 
-    def complete_run(self, run_id: str, status: str = "completed") -> None:
-        """Mark a run as completed."""
+    def complete_run(self, run_id: str, status: str = "completed") -> bool:
+        """Return whether the ledger accepted this final status."""
         if not self.enabled:
-            return
+            return False
 
         with self._get_conn() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
                 UPDATE runs SET status = ?, completed_at = ?
-                WHERE run_id = ?
+                WHERE run_id = ? AND status != 'interrupted'
             """,
                 (status, datetime.now(timezone.utc).isoformat(), run_id),
             )
+            updated = cursor.rowcount == 1
+            cursor.execute("DELETE FROM run_owners WHERE run_id=?", (run_id,))
             conn.commit()
+            return updated
 
     def create_capsule(
         self,
@@ -730,37 +741,43 @@ class ArtifactStore:
             f"artifact_id={artifact_id}]"
         )
 
+    def heartbeat(self, run_id: str) -> None:
+        if self.enabled:
+            with sqlite3.connect(self.db_path, timeout=0.05) as conn:
+                conn.execute(
+                    "UPDATE run_owners SET heartbeat=? WHERE run_id=? AND pid=?",
+                    (datetime.now(timezone.utc).isoformat(), run_id, os.getpid()),
+                )
+
     def cleanup_stale_runs(self, age_hours: float = 1.0) -> int:
-        """Mark stale runs (still 'running' after age_hours) as 'timed_out'.
-
-        Cleans up orphaned runs that were never properly completed due to
-        crashes, timeouts, or other failures.
-
-        Args:
-            age_hours: Age threshold in hours (default: 1.0)
-
-        Returns:
-            Number of runs cleaned up
-        """
-        if not self.enabled:
+        """Only settle an expired local lease when the owner is demonstrably gone."""
+        # A zero signal is not a liveness probe on Windows.
+        if not self.enabled or os.name != "posix":
             return 0
-
-        cutoff = datetime.now(timezone.utc).timestamp() - (age_hours * 3600)
-        cutoff_iso = datetime.fromtimestamp(cutoff, tz=timezone.utc).isoformat()
-
+        cutoff = datetime.fromtimestamp(
+            datetime.now(timezone.utc).timestamp() - age_hours * 3600, tz=timezone.utc
+        ).isoformat()
+        cleaned = 0
         with self._get_conn() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                UPDATE runs
-                SET status = 'timed_out', completed_at = ?
-                WHERE status = 'running' AND created_at < ?
-            """,
-                (datetime.now(timezone.utc).isoformat(), cutoff_iso),
-            )
-            cleaned = cursor.rowcount
-            conn.commit()
-
+            for run_id, pid, stamp in conn.execute(
+                "SELECT run_id,pid,heartbeat FROM run_owners WHERE heartbeat<?", (cutoff,)
+            ).fetchall():
+                if not isinstance(pid, int) or not 0 < pid < 2**31:
+                    continue
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    removed = conn.execute(
+                        "DELETE FROM run_owners WHERE run_id=? AND pid=? AND heartbeat=?",
+                        (run_id, pid, stamp),
+                    )
+                    if removed.rowcount:
+                        cleaned += conn.execute(
+                            "UPDATE runs SET status='interrupted',completed_at=? WHERE run_id=? AND status='running'",
+                            (datetime.now(timezone.utc).isoformat(), run_id),
+                        ).rowcount
+                except OSError:
+                    continue
         return cleaned
 
     @classmethod

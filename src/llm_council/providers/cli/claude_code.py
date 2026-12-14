@@ -196,10 +196,10 @@ class ClaudeCodeCLIProvider(ProviderAdapter):
             or reasoning.effort not in ("high", "low")
             or reasoning.budget_tokens is not None
             or reasoning.thinking_level is not None
-            or (request.model or self._default_model) != "claude-opus-5"
+            or (request.model or self._default_model) not in {"claude-opus-5", "claude-opus-5-5"}
         ):
             raise ValueError(
-                "Claude unsupported reasoning control: only high/low effort on claude-opus-5 "
+                "Claude unsupported reasoning control: only high/low effort on claude-opus-5 or claude-opus-5-5 "
                 "is native-proved; thinking off is unsupported"
             )
         return reasoning.effort
@@ -214,8 +214,9 @@ class ClaudeCodeCLIProvider(ProviderAdapter):
             raise ValueError("Claude unsupported backend selector value for CLAUDE_CODE_USE_VERTEX")
         if vertex == "1":
             return "vertex"
-        if environment.get("ANTHROPIC_AUTH_TOKEN") or environment.get("ANTHROPIC_CUSTOM_HEADERS"):
-            raise ValueError("Claude unsupported gateway auth source")
+        for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"):
+            if environment.get(key):
+                raise ValueError(f"Claude unsupported gateway auth source: {key}")
         has_api_key = bool(environment.get("ANTHROPIC_API_KEY"))
         token = bool(environment.get("CLAUDE_CODE_OAUTH_TOKEN"))
         if has_api_key and token:
@@ -225,7 +226,9 @@ class ClaudeCodeCLIProvider(ProviderAdapter):
         if token:
             return "oauth_token"
         if environment.get("ANTHROPIC_BASE_URL"):
-            raise ValueError("Claude unsupported subscription gateway auth source")
+            raise ValueError(
+                "Claude unsupported subscription gateway auth source: ANTHROPIC_BASE_URL"
+            )
         return "subscription"
 
     @staticmethod

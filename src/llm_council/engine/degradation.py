@@ -11,16 +11,21 @@ actions for different failure types.
 from __future__ import annotations
 
 import logging
+import math
+import random
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import Any
 
 from llm_council.providers.base import (
     NON_RETRYABLE_ERRORS,
     ErrorType,
-    classify_error,
+    classify_provider_error,
     get_billing_help_url,
+    provider_error_chain,
 )
 
 logger = logging.getLogger(__name__)
@@ -114,6 +119,28 @@ class DegradationReport:
         }
 
 
+def _retry_after_ms(error: Exception | str) -> int:
+    """Parse an HTTP delay or date without retaining response headers."""
+    for cause in provider_error_chain(error):
+        headers = getattr(getattr(cause, "response", None), "headers", None)
+        value = headers.get("Retry-After") if headers else None
+        if isinstance(value, str):
+            break
+    else:
+        return 0
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        # Bound conversion of untrusted header text. Nine digits already exceed our cap.
+        return int((value.lstrip("0") or "0")[:9]) * 1000
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            return 0
+        return max(0, math.ceil((when.timestamp() - time.time()) * 1000))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0
+
+
 class DegradationPolicy:
     """Policy engine for handling provider failures.
 
@@ -178,7 +205,7 @@ class DegradationPolicy:
             DegradationDecision with action and details
         """
         error_text = str(error)
-        error_type = classify_error(error_text, -1)
+        error_type = classify_provider_error(error)
 
         # Track retry count
         retry_key = f"{provider}:{phase}"
@@ -193,15 +220,18 @@ class DegradationPolicy:
             current_retries=current_retries,
             remaining_providers=remaining_providers,
         )
-        if (
-            decision.action == DegradationAction.RETRY
-            and retry_delay_budget_seconds is not None
-            and decision.retry_delay_ms / 1000 >= retry_delay_budget_seconds
-        ):
-            decision = DegradationDecision(
-                action=DegradationAction.SKIP,
-                reason="Provider request deadline leaves no time for retry",
-            )
+        if decision.action == DegradationAction.RETRY:
+            delay = decision.retry_delay_ms
+            jittered = min(self.MAX_RETRY_DELAY_MS, delay + random.randint(0, delay // 4))
+            decision.retry_delay_ms = max(jittered, _retry_after_ms(error))
+            if decision.retry_delay_ms > self.MAX_RETRY_DELAY_MS or (
+                retry_delay_budget_seconds is not None
+                and decision.retry_delay_ms / 1000 >= retry_delay_budget_seconds
+            ):
+                decision = DegradationDecision(
+                    action=DegradationAction.SKIP,
+                    reason="Provider backoff exceeds the retry budget",
+                )
 
         # Record the failure event
         event = FailureEvent(

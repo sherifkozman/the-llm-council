@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "the-llm-council"
-version = "0.10.0"
+version = "0.11.0"
 description = "Multi-LLM Council Framework for adversarial debate, cross-validation, and structured decision-making"
 readme = "README.md"
 license = "MIT"
@@ -37,6 +37,7 @@ dependencies = [
     "pydantic>=2.14.4",
     "httpx>=0.25",
     "anyio>=4.14.2",
+    "cryptography>=50.0.2",
     "certifi>=2026.10.19",
     "typer>=0.20.1",
     "rich>=13.0",

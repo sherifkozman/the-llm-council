@@ -142,7 +142,7 @@ def _loopback_tls_context(tmp_path):
 
 
 @pytest.fixture
-def isolated_env(tmp_path, monkeypatch, request):
+def isolated_env(tmp_path, monkeypatch, request, legacy_codex_feed):
     home = tmp_path / "parent"
     home.mkdir()
     path = os.environ["PATH"]
@@ -736,7 +736,7 @@ async def test_cancellation_reaps_owned_child(isolated_env, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("custom", [False, True])
-@pytest.mark.parametrize("version", ["0.167.0", "0.167.2", "0.169.0", "0.170.0"])
+@pytest.mark.parametrize("version", ["0.167.0", "0.167.2", "0.169.0", "0.170.0", "0.177.3"])
 async def test_chatgpt_login_uses_native_home_without_copying_refresh_token(
     isolated_env, tmp_path, monkeypatch, custom, version
 ):
@@ -764,6 +764,22 @@ async def test_chatgpt_login_uses_native_home_without_copying_refresh_token(
     auth_path = auth_root / "auth.json"
     auth_path.write_text(json.dumps(auth))
     calls = stub_cli(monkeypatch, version=version, admitted_profile="generation-v1")
+    if version == "0.177.3":
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        from llm_council.providers.cli import _codex_signed as signed
+
+        fetch = CodexCLIProvider._fetch_compatibility_record
+        value = json.loads(fetch.return_value)
+        build = value["records"][0]
+        build["contexts"] = [c for c in build["contexts"] if c["auth"] == "chatgpt"]
+        payload = json.dumps(value).encode()
+        key = Ed25519PrivateKey.generate()
+        monkeypatch.setattr(signed, "KEYS", (key.public_key().public_bytes_raw(),))
+        signature = key.sign(signed.signing_bytes("shared", 0, 1, payload))
+        fetch.return_value = json.dumps(
+            {"epoch": 0, "sequence": 1, "signature": signature.hex(), "payload": payload.decode()}
+        ).encode()
     provider = CodexCLIProvider(cli_path="synthetic")
     real_run = provider._run_cli
 
@@ -2169,6 +2185,7 @@ def test_native_adapter_tools_cannot_execute_and_auth_route_is_preserved(
         timeout=5,
     ).stdout.strip()
     shared_versions = {
+        "codex-cli 0.177.4",
         "codex-cli 0.167.0",
         "codex-cli 0.167.2",
         "codex-cli 0.169.0",

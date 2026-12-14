@@ -15,6 +15,8 @@ import pytest
 from llm_council.providers.base import GenerateRequest
 from llm_council.providers.cli import codex
 
+pytestmark = pytest.mark.usefixtures("legacy_codex_feed")
+
 CATALOG = b'{"models":[]}'
 
 
