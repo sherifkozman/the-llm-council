@@ -28,6 +28,7 @@ from llm_council.providers.cli.codex import CodexCLIProvider, _resolve_codex_exe
 
 launcher = Path(sys.argv[1]).resolve(strict=True)
 record_output = Path(sys.argv[2]).resolve()
+model = sys.argv[3] if len(sys.argv) > 3 else "gpt-6.1-sol"
 architecture = {"arm64": "arm64", "aarch64": "arm64", "amd64": "x86_64", "x86_64": "x86_64"}[
     platform.machine().lower()
 ]
@@ -289,7 +290,7 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
         ).stdout
         contexts = [
             {
-                "model": "gpt-6.1-sol",
+                "model": model,
                 "auth": auth,
                 "endpoint": endpoint,
                 "reasoning": reason,
@@ -322,7 +323,7 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
                 "records": [record],
             }
         ).encode()
-        provider = CodexCLIProvider(cli_path=str(launcher), default_model="gpt-6.1-sol", timeout=45)
+        provider = CodexCLIProvider(cli_path=str(launcher), default_model=model, timeout=45)
 
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -442,7 +443,7 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
             response = await provider.generate(
                 GenerateRequest(
                     prompt="Synthetic test only",
-                    model="gpt-6.1-sol",
+                    model=model,
                     timeout_seconds=45,
                     reasoning=ReasoningConfig(enabled=True, effort="high")
                     if context["reasoning"] == "high"
@@ -460,6 +461,7 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
             )
             assert response.text == scenario["text"] and captured
             for body, bearer, route, account in captured:
+                assert body["model"] == context["model"]
                 allowed_fields = {
                     "client_metadata",
                     "include",

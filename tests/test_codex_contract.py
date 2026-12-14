@@ -347,13 +347,26 @@ async def test_goal_tool_control_is_exact_version_only(isolated_env, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_01601_catalog_removes_only_verified_tool_controls(isolated_env, monkeypatch):
+@pytest.mark.parametrize(
+    "tools",
+    [
+        ["send_user_message_async", "clock"],
+        [
+            "request_user_input_async",
+            "send_message_to_user_async",
+            "clock",
+            "literature_search_query",
+            "multi_agent_v2_in_code_mode",
+        ],
+    ],
+)
+async def test_catalog_removes_only_verified_tool_controls(isolated_env, monkeypatch, tools):
     catalog = json.loads(json.dumps(CATALOG))
     selected = catalog["models"][0]
     selected.update(
         {
             "slug": "gpt-6.1-sol",
-            "experimental_supported_tools": ["send_user_message_async", "clock"],
+            "experimental_supported_tools": tools,
             "tool_mode": "code_mode_only",
             "multi_agent_version": "v2",
             "multi_agent_reasoning_effort": "xhigh",

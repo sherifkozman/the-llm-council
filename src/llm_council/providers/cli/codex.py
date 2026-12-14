@@ -1619,7 +1619,17 @@ class CodexCLIProvider(ProviderAdapter):
         if profile == "generation-v1":
             if (
                 selected.get("experimental_supported_tools")
-                not in ([], ["send_user_message_async", "clock"])
+                not in (
+                    [],
+                    ["send_user_message_async", "clock"],
+                    [
+                        "request_user_input_async",
+                        "send_message_to_user_async",
+                        "clock",
+                        "literature_search_query",
+                        "multi_agent_v2_in_code_mode",
+                    ],
+                )
                 or selected.get("tool_mode") not in (None, "direct", "code_mode_only")
                 or selected.get("multi_agent_version") not in (None, "disabled", "v2")
             ):
