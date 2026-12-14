@@ -50,6 +50,8 @@ from llm_council.providers.base import (
 from llm_council.providers.gemini import (
     LEGACY_MODEL_PREFIXES,
     STRUCTURED_OUTPUT_MODEL_PREFIXES,
+    _close_request_client,
+    _google_contents,
     _normalize_gemini_model,
     _strip_schema_meta_fields,
     _validate_gemini4_thinking,
@@ -306,6 +308,9 @@ class VertexAIProvider(ProviderAdapter):
             "contents": prompt_cache.source_text,
             "ttl": _cache_ttl_seconds(prompt_cache.ttl),
         }
+        instructions = [str(msg.content) for msg in request.messages or () if msg.role == "system"]
+        if instructions:
+            config["system_instruction"] = "\n\n".join(instructions)
         if prompt_cache.display_name:
             config["display_name"] = prompt_cache.display_name
         return config
@@ -463,22 +468,9 @@ class VertexAIProvider(ProviderAdapter):
     ) -> GenerateResponse | AsyncIterator[GenerateResponse]:
         """Generate response using Gemini via google-genai SDK."""
         _validate_gemini4_thinking(model, request.reasoning)
-        client = self._get_gemini_client(timeout_ms=self._client_timeout_ms(request))
 
-        # Build content - same format as GeminiProvider
-        contents: str | list[dict[str, Any]]
-        if request.messages:
-            contents = []
-            for m in request.messages:
-                role = "user" if m.role == "user" else "model"
-                contents.append({"role": role, "parts": [{"text": m.content}]})
-        elif request.prompt:
-            contents = request.prompt
-        else:
-            raise ValueError("Either 'messages' or 'prompt' must be provided")
-
-        # Build config dict
         config: dict[str, Any] = {}
+        contents = _google_contents(request, config)
         if request.max_tokens is not None:
             config["max_output_tokens"] = request.max_tokens
         if request.temperature is not None:
@@ -487,7 +479,6 @@ class VertexAIProvider(ProviderAdapter):
             config["top_p"] = request.top_p
         if request.stop:
             config["stop_sequences"] = list(request.stop)
-        cache_metadata = await self._prepare_cached_content(client, model, request, config)
 
         # Handle structured output
         if request.structured_output:
@@ -521,6 +512,13 @@ class VertexAIProvider(ProviderAdapter):
                 config["thinking_config"] = {
                     "thinking_level": "MEDIUM",
                 }
+
+        client = self._get_gemini_client(timeout_ms=self._client_timeout_ms(request))
+        try:
+            cache_metadata = await self._prepare_cached_content(client, model, request, config)
+        except BaseException:
+            await _close_request_client(client, self._gemini_client)
+            raise
 
         if request.stream:
             return self._generate_stream_with_cache_lifecycle(
@@ -559,7 +557,10 @@ class VertexAIProvider(ProviderAdapter):
                 else:
                     raise
         finally:
-            await self._cleanup_cached_content(client, request, cache_metadata)
+            try:
+                await self._cleanup_cached_content(client, request, cache_metadata)
+            finally:
+                await _close_request_client(client, self._gemini_client)
         return self._parse_response(response, prompt_cache=cache_metadata)
 
     async def _generate_stream_with_cache_lifecycle(
@@ -605,7 +606,10 @@ class VertexAIProvider(ProviderAdapter):
                 else:
                     raise
         finally:
-            await self._cleanup_cached_content(client, request, cache_metadata)
+            try:
+                await self._cleanup_cached_content(client, request, cache_metadata)
+            finally:
+                await _close_request_client(client, self._gemini_client)
         if completed and cache_metadata is not None:
             yield GenerateResponse(prompt_cache=cache_metadata)
 

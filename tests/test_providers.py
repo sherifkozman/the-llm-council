@@ -525,11 +525,11 @@ class TestErrorClassification:
         policy = DegradationPolicy(max_retries=2)
         first = policy.decide("codex", "Provider attempt deadline expired", "call", 2)
         assert first.action == DegradationAction.RETRY
-        assert first.retry_delay_ms == 1000
+        assert 1000 <= first.retry_delay_ms <= 1250
 
         second = policy.decide("codex", message, "call", 2)
         assert second.action == DegradationAction.RETRY
-        assert second.retry_delay_ms == 2000
+        assert 2000 <= second.retry_delay_ms <= 2500
         assert second.fallback_provider is None
         event = policy.get_report().failures[-1]
         assert event.error_type == ErrorType.NETWORK
@@ -3309,3 +3309,160 @@ class TestCLIAdapterAuthAndIsolation:
         assert "llm-council-claude-cwd-" in cwd
         # scratch dir is removed after the call
         assert not Path(cwd).exists()
+
+
+@pytest.mark.parametrize("provider", ["vertex-ai", "gemini"])
+@pytest.mark.asyncio
+async def test_google_system_message_is_not_assistant_history(provider, monkeypatch):
+    from llm_council.providers.gemini import GeminiProvider
+    from llm_council.providers.vertex import VertexAIProvider
+
+    client = MagicMock()
+    client.aio.models.generate_content = AsyncMock(return_value=SimpleNamespace(text="ok"))
+    adapter = VertexAIProvider() if provider == "vertex-ai" else GeminiProvider()
+    getter = "_get_gemini_client" if provider == "vertex-ai" else "_get_client"
+    monkeypatch.setattr(adapter, getter, lambda **kw: client)
+    await adapter.generate(
+        GenerateRequest(
+            model="gemini-4-argon",
+            messages=[
+                Message(role="system", content="Review only"),
+                Message(role="user", content="A"),
+                Message(role="assistant", content="B"),
+                Message(role="user", content="C"),
+            ],
+        )
+    )
+    call = client.aio.models.generate_content.await_args.kwargs
+    assert call["config"]["system_instruction"] == "Review only"
+    assert [c["role"] for c in call["contents"]] == ["user", "model", "user"]
+
+
+@pytest.mark.parametrize(
+    ("message", "category"),
+    [
+        (
+            "Codex runtime snapshot did not match a compatibility record for this build, model, authentication, reasoning and output context",
+            "compatibility",
+        ),
+        ("Codex compatibility record unavailable", "record_unavailable"),
+        ("Claude unsupported subscription gateway auth source", "configuration"),
+    ],
+)
+def test_deterministic_provider_diagnostics(message, category):
+    from llm_council.providers.base import NON_RETRYABLE_ERRORS, classify_error
+
+    error = classify_error(message)
+    assert error.value == category
+    assert error in NON_RETRYABLE_ERRORS
+
+
+@pytest.mark.parametrize(
+    ("detail", "category"),
+    [
+        ("Unsupported response_format json_schema", "schema_unsupported"),
+        ("Invalid model", "bad_request"),
+        ("Malformed JSON schema", "bad_request"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_openrouter_400_classification(detail, category):
+    import httpx
+
+    from llm_council.providers.base import (
+        NON_RETRYABLE_ERRORS,
+        StructuredOutputConfig,
+        classify_error,
+    )
+    from llm_council.providers.openrouter import OpenRouterProvider
+
+    provider = OpenRouterProvider(api_key="fixture")
+    client = AsyncMock()
+    client.post.return_value = httpx.Response(400, json={"error": {"message": detail + " PRIVATE"}})
+    with (
+        patch.object(provider, "_get_client", return_value=client),
+        pytest.raises(RuntimeError) as error,
+    ):
+        await provider.generate(
+            GenerateRequest(
+                prompt="hi",
+                structured_output=StructuredOutputConfig(
+                    name="sample", json_schema={"type": "object"}
+                ),
+            )
+        )
+    assert "PRIVATE" not in str(error.value)
+    kind = classify_error(str(error.value))
+    assert kind.value == category and kind in NON_RETRYABLE_ERRORS
+
+
+@pytest.mark.parametrize("provider", ["vertex-ai", "gemini"])
+@pytest.mark.asyncio
+async def test_google_request_client_closed_after_failure_and_cache_separates_system(
+    provider, monkeypatch
+):
+    from llm_council.providers.base import PromptCacheConfig
+    from llm_council.providers.gemini import GeminiProvider, _google_contents
+    from llm_council.providers.vertex import VertexAIProvider
+
+    adapter = VertexAIProvider() if provider == "vertex-ai" else GeminiProvider()
+    client = MagicMock()
+    client.aio.aclose = AsyncMock()
+    client.aio.models.generate_content = AsyncMock(side_effect=TimeoutError("fixture"))
+    getter = "_get_gemini_client" if provider == "vertex-ai" else "_get_client"
+    monkeypatch.setattr(adapter, getter, lambda **kw: client)
+    req = GenerateRequest(
+        model="gemini-4-argon",
+        timeout_seconds=7,
+        messages=[Message(role="system", content="policy"), Message(role="user", content="task")],
+    )
+    with pytest.raises(TimeoutError):
+        await adapter.generate(req)
+    client.aio.aclose.assert_awaited_once()
+    client.close.assert_called_once()
+    cached = req.model_copy(
+        update={
+            "prompt_cache": PromptCacheConfig(
+                mode="cached_content", create_if_missing=True, source_text="context"
+            )
+        }
+    )
+    config = {}
+    _google_contents(cached, config)
+    assert "system_instruction" not in config
+    assert adapter._cache_create_config(cached)["system_instruction"] == "policy"
+
+
+@pytest.mark.parametrize(
+    "status,kind", [(429, ErrorType.RATE_LIMIT), (504, ErrorType.TIMEOUT), (503, ErrorType.NETWORK)]
+)
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_transient_http_retry_after(status, kind, monkeypatch, wrapped):
+    from llm_council.engine.degradation import DegradationAction, DegradationPolicy
+
+    error = RuntimeError("authentication mentioned in response body")
+    error.response = SimpleNamespace(status_code=status, headers={"Retry-After": "4"})
+    headers = error.response.headers
+    if wrapped:
+        cause = error
+        error = RuntimeError("outer exception")
+        error.__cause__ = cause
+    policy = DegradationPolicy()
+    decision = policy.decide("vertex-ai", error, "draft", 2, retry_delay_budget_seconds=5)
+    assert decision.action == DegradationAction.RETRY
+    assert decision.retry_delay_ms == 4000
+    assert policy.get_report().failures[0].error_type == kind
+    assert (
+        policy.decide("vertex-ai", error, "draft", 2, retry_delay_budget_seconds=4).action
+        == DegradationAction.SKIP
+    )
+
+    monkeypatch.setattr("llm_council.engine.degradation.time.time", lambda: 0)
+    headers["Retry-After"] = "Thu, 01 Jan 1970 00:00:06 GMT"
+    assert policy.decide("vertex-ai", error, "draft", 2).retry_delay_ms == 6000
+    headers["Retry-After"] = "120"
+    assert (
+        DegradationPolicy().decide("vertex-ai", error, "draft", 2).action == DegradationAction.SKIP
+    )
+    headers["Retry-After"] = "not a time"
+    assert 1000 <= DegradationPolicy().decide("vertex-ai", error, "draft", 2).retry_delay_ms <= 1250

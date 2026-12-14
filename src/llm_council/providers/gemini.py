@@ -192,6 +192,45 @@ def _is_cached_content_expiry_error(exc: Exception) -> bool:
     )
 
 
+async def _close_request_client(client: Any, shared: Any) -> None:
+    """The SDK allocates new transports for non-default request timeouts."""
+    if client is shared:
+        return
+    try:
+        await _maybe_await(client.aio.aclose())
+    finally:
+        client.close()
+
+
+def _google_contents(
+    request: GenerateRequest, config: dict[str, Any]
+) -> str | list[dict[str, Any]]:
+    """Keep system instructions out of generated model history on both Google routes."""
+    if not request.messages:
+        if not request.prompt:
+            raise ValueError("Either 'messages' or 'prompt' must be provided")
+        return request.prompt
+    system = []
+    contents = []
+    for message in request.messages:
+        if message.role == "system":
+            if not isinstance(message.content, str):
+                raise ValueError("Google system instructions require text")
+            system.append(message.content)
+            continue
+        role = "user" if message.role == "user" else "model"
+        contents.append({"role": role, "parts": [{"text": message.content}]})
+    if system:
+        cache = request.prompt_cache
+        if cache and cache.enabled and cache.mode == "cached_content":
+            if cache.cached_content_name:
+                raise ValueError("An existing Google cache cannot receive a new system instruction")
+            # The cache owns the instruction. Google rejects it on generation.
+        else:
+            config["system_instruction"] = "\n\n".join(system)
+    return contents
+
+
 class GeminiProvider(ProviderAdapter):
     """Gemini API provider adapter.
 
@@ -318,6 +357,9 @@ class GeminiProvider(ProviderAdapter):
             "contents": prompt_cache.source_text,
             "ttl": _cache_ttl_seconds(prompt_cache.ttl),
         }
+        instructions = [str(msg.content) for msg in request.messages or () if msg.role == "system"]
+        if instructions:
+            config["system_instruction"] = "\n\n".join(instructions)
         if prompt_cache.display_name:
             config["display_name"] = prompt_cache.display_name
         return config
@@ -418,23 +460,9 @@ class GeminiProvider(ProviderAdapter):
         """Generate a response using the Gemini API."""
         model = request.model or self._default_model
         _validate_gemini4_thinking(model, request.reasoning)
-        client = self._get_client(timeout_ms=self._client_timeout_ms(request))
 
-        # Build content - new SDK uses simple string or list format
-        contents: str | list[dict[str, Any]]
-        if request.messages:
-            # Convert messages to the format expected by the new SDK
-            contents = []
-            for m in request.messages:
-                role = "user" if m.role == "user" else "model"
-                contents.append({"role": role, "parts": [{"text": m.content}]})
-        elif request.prompt:
-            contents = request.prompt
-        else:
-            raise ValueError("Either 'messages' or 'prompt' must be provided")
-
-        # Build config dict
         config: dict[str, Any] = {}
+        contents = _google_contents(request, config)
         if request.max_tokens is not None:
             config["max_output_tokens"] = request.max_tokens
         if request.temperature is not None:
@@ -443,7 +471,6 @@ class GeminiProvider(ProviderAdapter):
             config["top_p"] = request.top_p
         if request.stop:
             config["stop_sequences"] = list(request.stop)
-        cache_metadata = await self._prepare_cached_content(client, model, request, config)
 
         # Handle structured output - requires response_mime_type and response_schema
         # See: https://ai.google.dev/gemini-api/docs/structured-output
@@ -486,6 +513,13 @@ class GeminiProvider(ProviderAdapter):
                     "thinking_level": "MEDIUM",
                 }
 
+        client = self._get_client(timeout_ms=self._client_timeout_ms(request))
+        try:
+            cache_metadata = await self._prepare_cached_content(client, model, request, config)
+        except BaseException:
+            await _close_request_client(client, self._client)
+            raise
+
         if request.stream:
             return self._generate_stream_with_cache_lifecycle(
                 client, model, contents, config, request, cache_metadata
@@ -524,7 +558,10 @@ class GeminiProvider(ProviderAdapter):
                 else:
                     raise
         finally:
-            await self._cleanup_cached_content(client, request, cache_metadata)
+            try:
+                await self._cleanup_cached_content(client, request, cache_metadata)
+            finally:
+                await _close_request_client(client, self._client)
         return self._parse_response(response, prompt_cache=cache_metadata)
 
     async def _generate_stream_with_cache_lifecycle(
@@ -570,7 +607,10 @@ class GeminiProvider(ProviderAdapter):
                 else:
                     raise
         finally:
-            await self._cleanup_cached_content(client, request, cache_metadata)
+            try:
+                await self._cleanup_cached_content(client, request, cache_metadata)
+            finally:
+                await _close_request_client(client, self._client)
         if completed and cache_metadata is not None:
             yield GenerateResponse(prompt_cache=cache_metadata)
 

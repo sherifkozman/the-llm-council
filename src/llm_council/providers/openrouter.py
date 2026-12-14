@@ -327,10 +327,31 @@ class OpenRouterProvider(ProviderAdapter):
             headers=self._get_headers(),
             json=body,
         )
-        response.raise_for_status()
+        self._check_response(response, body)
         data = response.json()
 
         return self._parse_response(data)
+
+    @staticmethod
+    def _check_response(response: httpx.Response, body: dict[str, Any]) -> None:
+        if response.status_code == 400:
+            # Provider error bodies can echo user content. Keep only the category.
+            try:
+                detail = response.json()["error"]["message"].lower()
+            except (ValueError, KeyError, TypeError, AttributeError):
+                detail = ""
+            if (
+                body.get("response_format", {}).get("type") == "json_schema"
+                and any(
+                    key in detail for key in ("response_format", "json_schema", "structured output")
+                )
+                and any(
+                    word in detail for word in ("unsupported", "not supported", "does not support")
+                )
+            ):
+                raise RuntimeError("openrouter_schema_unsupported: HTTP 400")
+            raise RuntimeError("openrouter_bad_request: HTTP 400")
+        response.raise_for_status()
 
     async def _generate_stream(
         self, client: httpx.AsyncClient, body: dict[str, Any]
@@ -342,7 +363,9 @@ class OpenRouterProvider(ProviderAdapter):
             headers=self._get_headers(),
             json=body,
         ) as response:
-            response.raise_for_status()
+            if response.status_code == 400:
+                await response.aread()
+            self._check_response(response, body)
             async for line in response.aiter_lines():
                 if not line or not line.startswith("data: "):
                     continue

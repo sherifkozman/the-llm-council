@@ -46,6 +46,7 @@ from llm_council.providers.base import (
     classify_error,
     token_counts_present,
 )
+from llm_council.providers.cli import _codex_signed
 from llm_council.providers.cli._compatibility import (
     native_identity,
     selected_cli_path,
@@ -498,10 +499,12 @@ class _CodexAdmission:
     payload: bytes
     criteria: dict[str, str]
     record: dict[str, Any]
+    verified: _codex_signed.VerifiedRecord | None = None
 
     def is_current(self, *, allow_pending: bool = False) -> bool:
         if (
-            self.snapshot.executable_sha256 is None
+            (not allow_pending and self.verified is not None and not self.verified.current())
+            or self.snapshot.executable_sha256 is None
             or self.snapshot.inventory_sha256 is None
             or self.snapshot.cleanup_confirmed.closed
             or (not self.snapshot.cleanup_confirmed.settled and not allow_pending)
@@ -1118,6 +1121,7 @@ class CodexCLIProvider(ProviderAdapter):
         suppress_error_details: bool = False,
         cleanup_confirmed: _SnapshotCleanup | None = None,
         pre_spawn_guard: Callable[[], bool] | None = None,
+        verified: _codex_signed.VerifiedRecord | None = None,
     ) -> tuple[int, _LiveCodexState]:
         """Own spawn, one set of pipe readers and finite cancellation-safe cleanup."""
         if cleanup_confirmed is not None:
@@ -1146,6 +1150,19 @@ class CodexCLIProvider(ProviderAdapter):
                     raise _PreSpawnRejectedError(str(exc)) from exc
 
             check_deadline()
+            async with contextlib.AsyncExitStack() as stack:
+                if verified is not None:
+                    await stack.enter_async_context(_codex_signed.revision_gate())
+                    check_deadline()
+                    try:
+                        stack.enter_context(verified.locked())
+                    except Exception as exc:
+                        raise _PreSpawnRejectedError(
+                            "Codex compatibility record unavailable or superseded"
+                        ) from exc
+                return await spawn_locked(check_deadline)
+
+        async def spawn_locked(check_deadline: Callable[[], None]) -> asyncio.subprocess.Process:
             try:
                 if pre_spawn_guard is not None and not pre_spawn_guard():
                     raise _PreSpawnRejectedError(
@@ -1403,7 +1420,19 @@ class CodexCLIProvider(ProviderAdapter):
         worker = Path(__file__).with_name("_codex_record_worker.py")
         fetch_deadline = min(deadline, asyncio.get_running_loop().time() + 5.0)
         code, state = await self._run_cli(
-            [sys.executable, "-I", str(worker), certifi.where(), *(["shared"] if shared else [])],
+            [
+                sys.executable,
+                "-I",
+                str(worker),
+                certifi.where(),
+                *(
+                    ["signed-shared" if shared else "signed-legacy"]
+                    if _codex_signed.KEYS
+                    else ["shared"]
+                    if shared
+                    else []
+                ),
+            ],
             env={
                 key: value
                 for key, value in self._record_environment(tempfile.gettempdir()).items()
@@ -1457,6 +1486,16 @@ class CodexCLIProvider(ProviderAdapter):
             payload = await self._fetch_compatibility_record(deadline=deadline)
         if payload is None:
             raise RuntimeError("Codex compatibility record unavailable")
+        verified = None
+        if _codex_signed.KEYS:
+            async with _codex_signed.revision_gate():
+                self._require_remaining(deadline)
+                verified = _codex_signed.verify(
+                    payload,
+                    "shared" if runtime.native_home is not None else "legacy",
+                    datetime.now(timezone.utc),
+                )
+            payload = verified.payload
         validated_payload: bytes = payload
         candidates = _compatibility_candidates(
             payload, criteria, datetime.now(timezone.utc), clock=lambda: datetime.now(timezone.utc)
@@ -1481,6 +1520,7 @@ class CodexCLIProvider(ProviderAdapter):
                     env=env,
                     cwd=cwd,
                     deadline=deadline,
+                    verified=verified,
                     cleanup_confirmed=snapshot.cleanup_confirmed,
                     pre_spawn_guard=lambda: _snapshot_has_current_candidate(
                         validated_payload, criteria, snapshot, allow_pending=True
@@ -1496,6 +1536,7 @@ class CodexCLIProvider(ProviderAdapter):
                     env=env,
                     cwd=cwd,
                     deadline=deadline,
+                    verified=verified,
                     cleanup_confirmed=snapshot.cleanup_confirmed,
                     pre_spawn_guard=lambda: _snapshot_has_current_candidate(
                         validated_payload, criteria, snapshot, allow_pending=True
@@ -1535,7 +1576,13 @@ class CodexCLIProvider(ProviderAdapter):
                     )
                     if operation_error is None:
                         raise RuntimeError(f"Codex probe cleanup incomplete; retained at {home}")
-            yield _CodexAdmission(snapshot, version, catalog, payload, criteria, record)
+            if (
+                runtime.native_home is not None
+                and verified is None
+                and version not in _SHARED_LOGIN_VERSIONS
+            ):
+                raise RuntimeError("Codex native shared login requires a qualified CLI version")
+            yield _CodexAdmission(snapshot, version, catalog, payload, criteria, record, verified)
 
     @staticmethod
     def _write_generation_catalog(
@@ -1572,7 +1619,17 @@ class CodexCLIProvider(ProviderAdapter):
         if profile == "generation-v1":
             if (
                 selected.get("experimental_supported_tools")
-                not in ([], ["send_user_message_async", "clock"])
+                not in (
+                    [],
+                    ["send_user_message_async", "clock"],
+                    [
+                        "request_user_input_async",
+                        "send_message_to_user_async",
+                        "clock",
+                        "literature_search_query",
+                        "multi_agent_v2_in_code_mode",
+                    ],
+                )
                 or selected.get("tool_mode") not in (None, "direct", "code_mode_only")
                 or selected.get("multi_agent_version") not in (None, "disabled", "v2")
             ):
@@ -1794,6 +1851,7 @@ class CodexCLIProvider(ProviderAdapter):
                 raise RuntimeError("Codex compatibility record expired before generation")
             run_options: dict[str, Any] = {
                 "cleanup_confirmed": admission.snapshot.cleanup_confirmed,
+                "verified": admission.verified,
                 "pre_spawn_guard": lambda: admission.is_current(allow_pending=True),
             }
             code, state = await self._run_cli(
@@ -1861,8 +1919,6 @@ class CodexCLIProvider(ProviderAdapter):
         async with self._admit_recorded_codex(
             runtime, request, deadline=deadline, identity=identity
         ) as admission:
-            if runtime.native_home is not None and admission.version not in _SHARED_LOGIN_VERSIONS:
-                raise RuntimeError("Codex native shared login requires a qualified CLI version")
             home = self._create_isolated_cli_home(runtime)
             operation_error: BaseException | None = None
             try:
@@ -1917,8 +1973,6 @@ class CodexCLIProvider(ProviderAdapter):
         async with self._admit_recorded_codex(
             runtime, request, deadline=deadline, identity=identity
         ) as admission:
-            if runtime.native_home is not None and admission.version not in _SHARED_LOGIN_VERSIONS:
-                raise RuntimeError("Codex native shared login requires a qualified CLI version")
             home = self._create_isolated_cli_home(runtime)
             operation_error: BaseException | None = None
             try:
@@ -1943,6 +1997,7 @@ class CodexCLIProvider(ProviderAdapter):
                     cwd=str(root / "work"),
                     deadline=deadline,
                     cleanup_confirmed=admission.snapshot.cleanup_confirmed,
+                    verified=admission.verified,
                     pre_spawn_guard=lambda: admission.is_current(allow_pending=True),
                 )
                 if code != 0:

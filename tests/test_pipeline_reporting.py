@@ -87,13 +87,15 @@ async def test_failed_draft_records_only_executed_retry():
 
 
 @pytest.mark.asyncio
-async def test_failed_synthesis_preserves_attempts_and_timing():
+@pytest.mark.parametrize("structured, attempts", [(False, 1), (True, 2)])
+async def test_failed_synthesis_preserves_attempts_and_timing(structured, attempts):
     orch, adapter = runner()
+    adapter.supports.return_value = structured
     adapter.generate.side_effect = RuntimeError("Synthetic synthesis failure")
     result = await orch.run("synthetic", "synthetic")
-    assert adapter.generate.await_count == 2
+    assert adapter.generate.await_count == attempts
     assert result.output == {"ok": True}
-    assert result.synthesis_attempts == 2
+    assert result.synthesis_attempts == attempts
     assert "synthesis" in [timing.phase for timing in result.phase_timings]
     assert result.execution_status == "degraded"
 
@@ -518,3 +520,67 @@ async def test_manifest_write_failure_degrades_result_and_ledger(tmp_path):
             ).fetchone()[0]
             == "degraded"
         )
+
+
+@pytest.mark.asyncio
+async def test_generation_limit_charges_retries_and_never_overruns():
+    orch, adapter = runner()
+    adapter.supports.return_value = True
+    orch._config = type(orch._config)(
+        max_provider_calls=1, enable_artifacts=False, enable_graceful_degradation=False
+    )
+    adapter.generate.side_effect = RuntimeError("Synthetic synthesis failure")
+    result = await orch.run("synthetic", "synthetic")
+    assert adapter.generate.await_count == 1
+    assert result.execution_plan["execution_summary"]["phase_stops"]["synthesis"] == "call_limit"
+    assert result.execution_plan["execution_summary"]["remaining_calls"] == 0
+    assert result.execution_status != "completed"
+
+
+@pytest.mark.asyncio
+async def test_overall_timeout_preserves_drafts_and_cancels_child():
+    orch, adapter = runner()
+    orch._config = type(orch._config)(overall_timeout=0.08, enable_artifacts=False)
+    stopped = asyncio.Event()
+
+    async def slow(request):
+        try:
+            await asyncio.sleep(0.4)
+            return GenerateResponse(text='{"ok":true}')
+        finally:
+            stopped.set()
+
+    adapter.generate.side_effect = slow
+    result = await orch.run("synthetic", "synthetic")
+    assert stopped.is_set() and not result.success and result.drafts
+    assert result.execution_plan["execution_summary"]["stop_reason"] == "overall_timeout"
+    assert adapter.generate.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_call_limit_is_shared_between_parallel_providers():
+    orch, adapter = runner()
+    orch._config = type(orch._config)(
+        max_provider_calls=1, enable_artifacts=False, enable_graceful_degradation=False
+    )
+    orch._execution_plan = {}
+    results = await asyncio.gather(
+        *(
+            orch._call_provider(p, adapter, GenerateRequest(prompt="synthetic"), phase="draft")
+            for p in ("first", "second")
+        ),
+        return_exceptions=True,
+    )
+    assert adapter.generate.await_count == 1
+    assert sum(isinstance(r, RuntimeError) and "call limit" in str(r) for r in results) == 1
+    assert sum(orch._cost_started_calls.values()) == 1
+
+
+async def test_missing_ledger_row_does_not_report_finalized(tmp_path):
+    orch, _ = runner()
+    store = ArtifactStore(artifact_dir=tmp_path / "a", db_path=tmp_path / "l.db")
+    orch._artifact_store = store
+    with patch.object(store, "complete_run", return_value=False):
+        result = await orch.run("synthetic", "synthetic")
+    assert result.execution_plan["persistence"]["ledger_finalized"] is False
+    assert result.execution_status == "degraded"

@@ -59,6 +59,8 @@ class Council:
 
         return OrchestratorConfig(
             timeout=config.timeout,
+            max_provider_calls=config.max_provider_calls,
+            overall_timeout=config.overall_timeout,
             prompt_cache_auto=config.prompt_cache_auto,
             cost_per_1k_input=dict(config.cost_per_1k_input),
             cost_per_1k_output=dict(config.cost_per_1k_output),
@@ -115,6 +117,12 @@ class Council:
         if effective_follow_router and subagent != "router":
             raise ValueError("follow_router can only be used when subagent='router'")
 
+        if effective_follow_router and (
+            self.config.max_provider_calls is not None or self.config.overall_timeout is not None
+        ):
+            raise ValueError(
+                "Run limits require a single subagent. Select the target without --route."
+            )
         initial_result = await self._orchestrator.run(task=task, subagent=subagent)
         if not effective_follow_router:
             return initial_result

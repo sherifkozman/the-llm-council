@@ -11,9 +11,11 @@ _MAX_BYTES = 256 * 1024
 
 
 def fetch_record(ca_bundle: str, kind: str = "legacy") -> bytes:
-    if kind not in {"legacy", "shared"}:
+    if kind not in {"legacy", "shared", "signed-shared", "signed-legacy"}:
         raise ValueError("unknown compatibility record kind")
     path = _SHARED_PATH if kind == "shared" else _PATH
+    if kind.startswith("signed-"):
+        path = f"/sherifkozman/the-llm-council/main/compatibility/codex-{kind}.json"
     connection = http.client.HTTPSConnection(
         _HOST, context=ssl.create_default_context(cafile=ca_bundle), timeout=5.0
     )

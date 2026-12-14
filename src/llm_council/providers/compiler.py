@@ -465,7 +465,7 @@ def _compile_cli_reasoning(
         and (reasoning.enabled or effort == "none")
     ) or (
         identity == "claude"
-        and request.model == "claude-opus-5"
+        and request.model in {"claude-opus-5", "claude-opus-5-5"}
         and reasoning.enabled
         and effort in {"high", "low"}
     )

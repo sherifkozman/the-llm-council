@@ -119,7 +119,14 @@ async def test_fetch_launcher_uses_only_sanitized_environment(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_shared_fetch_launcher_selects_fixed_shared_feed(monkeypatch):
+@pytest.mark.parametrize(
+    ("pinned", "shared", "kind"),
+    [(False, True, "shared"), (True, True, "signed-shared"), (True, False, "signed-legacy")],
+)
+async def test_shared_fetch_launcher_selects_fixed_shared_feed(monkeypatch, pinned, shared, kind):
+    from llm_council.providers.cli import _codex_signed
+
+    monkeypatch.setattr(_codex_signed, "KEYS", (bytes(32),) if pinned else ())
     module = importlib.import_module("llm_council.providers.cli.codex")
     provider = module.CodexCLIProvider(cli_path="synthetic")
     calls = []
@@ -130,9 +137,9 @@ async def test_shared_fetch_launcher_selects_fixed_shared_feed(monkeypatch):
 
     monkeypatch.setattr(provider, "_run_cli", fake_run)
     await provider._fetch_compatibility_record(
-        deadline=asyncio.get_running_loop().time() + 5, shared=True
+        deadline=asyncio.get_running_loop().time() + 5, shared=shared
     )
-    assert calls[0][0][-1] == "shared"
+    assert calls[0][0][-1] == kind
     assert calls[0][1]["env"] == {"PATH": module.os.defpath}
 
 

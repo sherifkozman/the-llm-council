@@ -8,18 +8,55 @@ on:
       - "tests/*codex*"
       - "compatibility/**"
       - ".github/workflows/codex-platforms.yml"
+  schedule:
+    - cron: "40 6 * * *"
   workflow_dispatch:
     inputs:
       codex-version:
         description: Official stable Codex version to qualify
         required: true
-        default: "0.167.2"
 
 permissions:
   contents: read
 
 jobs:
+  detect:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check stable version and expiration without running upstream code
+        run: |
+          python3 - <<'PY'
+          import json, re, urllib.request
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          with urllib.request.urlopen("https://registry.npmjs.org/@openai%2fcodex/latest", timeout=15) as r:
+              version = json.load(r)["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit("Unexpected stable version")
+          overdue = False
+          for route in ("shared", "legacy"):
+              path = Path(f"compatibility/codex-signed-{route}.json")
+              feed = json.loads(json.loads(path.read_text())["payload"])
+              days = (datetime.fromisoformat(feed["expires_at"].replace("Z", "+00:00")) - datetime.now(timezone.utc)).days
+              if not any(item["version"] == f"codex-cli {version}" for item in feed["records"]):
+                  print(f"::warning::{route} needs qualification for Codex {version}")
+                  overdue = True
+              if days <= 14:
+                  level = "error" if days <= 2 else "warning" if days <= 7 else "notice"
+                  print(f"::{level}::{route} validity remaining in days: {days}")
+                  overdue = True
+          if overdue:
+              raise SystemExit("Codex compatibility review required")
+          PY
+
   native:
+    if: github.event_name != 'schedule'
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -33,6 +70,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -41,10 +79,13 @@ jobs:
           node-version: ">=26.13.1 <27"
       - name: Install candidate and official native runtime
         env:
-          CODEX_VERSION: ${{ inputs.codex-version || '0.167.2' }}
+          CODEX_VERSION: ${{ inputs.codex-version || '0.177.4' }}
         run: |
           [[ "$CODEX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           python -m pip install -e '.[dev]'
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" && "$RUNNER_OS" == "Linux" && "$RUNNER_ARCH" == "X64" ]]; then
+            PR_BASE_SHA="$(git rev-parse HEAD^1)" python tests/codex_release_check.py
+          fi
           npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/codex" "@openai/codex@$CODEX_VERSION"
       - name: Test portable validation and native generation isolation
         run: |

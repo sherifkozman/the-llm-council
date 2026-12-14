@@ -28,6 +28,7 @@ from llm_council.providers.cli.codex import CodexCLIProvider, _resolve_codex_exe
 
 launcher = Path(sys.argv[1]).resolve(strict=True)
 record_output = Path(sys.argv[2]).resolve()
+model = sys.argv[3] if len(sys.argv) > 3 else "gpt-6.1-sol"
 architecture = {"arm64": "arm64", "aarch64": "arm64", "amd64": "x86_64", "x86_64": "x86_64"}[
     platform.machine().lower()
 ]
@@ -289,7 +290,7 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
         ).stdout
         contexts = [
             {
-                "model": "gpt-6.1-sol",
+                "model": model,
                 "auth": auth,
                 "endpoint": endpoint,
                 "reasoning": reason,
@@ -322,7 +323,16 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
                 "records": [record],
             }
         ).encode()
-        provider = CodexCLIProvider(cli_path=str(launcher), default_model="gpt-6.1-sol", timeout=45)
+        provider = CodexCLIProvider(cli_path=str(launcher), default_model=model, timeout=45)
+
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        from llm_council.providers.cli import _codex_signed as signed
+
+        key = Ed25519PrivateKey.generate()
+        signed.KEYS = (key.public_key().public_bytes_raw(),)
+
+        revision = 1
 
         async def fake_fetch(*, deadline, shared=False):
             provider._require_remaining(deadline)
@@ -332,7 +342,19 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
                 for context in document["records"][0]["contexts"]
                 if (context["auth"] == "chatgpt") == shared
             ]
-            return json.dumps(document).encode()
+            if revision == 1:
+                document["records"] = []
+            body = json.dumps(document).encode()
+            route = "shared" if shared else "legacy"
+            signature = key.sign(signed.signing_bytes(route, 0, revision, body))
+            return json.dumps(
+                {
+                    "epoch": 0,
+                    "sequence": revision,
+                    "payload": body.decode(),
+                    "signature": signature.hex(),
+                }
+            ).encode()
 
         provider._fetch_compatibility_record = fake_fetch
         claims = {
@@ -389,6 +411,7 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
         provider._run_cli = route_to_loopback
 
         async def run_case(context, attack):
+            global revision
             scenario.update(
                 context=context,
                 attack=attack,
@@ -410,10 +433,17 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
             if context["endpoint"] == "custom":
                 native_config += f"openai_base_url = {json.dumps(base_url + '/v1')}\n"
             (native_home / "config.toml").write_text(native_config)
+            if revision == 1:
+                missing = await provider.doctor()
+                assert not missing.ok and "no current matching" in missing.message, missing.message
+                revision = 2
+                ready = await provider.doctor()
+                assert ready.ok, ready.message
+                print("PASS rejected before and admitted after signed update", flush=True)
             response = await provider.generate(
                 GenerateRequest(
                     prompt="Synthetic test only",
-                    model="gpt-6.1-sol",
+                    model=model,
                     timeout_seconds=45,
                     reasoning=ReasoningConfig(enabled=True, effort="high")
                     if context["reasoning"] == "high"
@@ -431,6 +461,7 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
             )
             assert response.text == scenario["text"] and captured
             for body, bearer, route, account in captured:
+                assert body["model"] == context["model"]
                 allowed_fields = {
                     "client_metadata",
                     "include",

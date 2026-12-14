@@ -9,6 +9,8 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "compatibility/**"
 
   # Allow manual trigger
   workflow_dispatch:
@@ -44,6 +46,13 @@ jobs:
       - name: Build package
         run: |
           uv build
+
+      - name: Verify production Codex trust and served revisions
+        if: github.event_name == 'release'
+        run: |
+          uv venv
+          uv pip install dist/*.whl
+          .venv/bin/python tests/codex_release_check.py
 
       - name: Store the distribution packages
         uses: actions/upload-artifact@v7

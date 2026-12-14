@@ -2283,12 +2283,13 @@ wheels = [
 
 [[package]]
 name = "the-llm-council"
-version = "0.10.0"
+version = "0.11.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
     { name = "anyio" },
     { name = "certifi" },
+    { name = "cryptography" },
     { name = "httpx" },
     { name = "jsonschema" },
     { name = "pydantic" },
@@ -2351,6 +2352,7 @@ requires-dist = [
     { name = "anthropic", extras = ["vertex"], marker = "extra == 'vertex'", specifier = ">=0.87.0" },
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "certifi", specifier = ">=2026.10.19" },
+    { name = "cryptography", specifier = ">=50.0.2" },
     { name = "google-auth", marker = "extra == 'vertex'", specifier = ">=2.0" },
     { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=1.52.0" },
     { name = "google-genai", marker = "extra == 'google'", specifier = ">=1.52.0" },

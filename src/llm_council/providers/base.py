@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from enum import Enum
 from typing import Any, ClassVar, Literal
 
@@ -27,6 +27,11 @@ class ErrorType(str, Enum):
     MODEL_UNAVAILABLE = "model_unavailable"
     NETWORK = "network"
     EMPTY_RESPONSE = "empty_response"
+    COMPATIBILITY = "compatibility"
+    RECORD_UNAVAILABLE = "record_unavailable"
+    BAD_REQUEST = "bad_request"
+    SCHEMA_UNSUPPORTED = "schema_unsupported"
+    CONFIGURATION = "configuration"
     UNKNOWN = "unknown"
 
 
@@ -38,6 +43,11 @@ NON_RETRYABLE_ERRORS = frozenset(
         ErrorType.CLI_NOT_FOUND,
         ErrorType.EMPTY_RESPONSE,
         ErrorType.PROVIDER_BUSY,
+        ErrorType.COMPATIBILITY,
+        ErrorType.RECORD_UNAVAILABLE,
+        ErrorType.BAD_REQUEST,
+        ErrorType.SCHEMA_UNSUPPORTED,
+        ErrorType.CONFIGURATION,
     }
 )
 
@@ -124,6 +134,51 @@ _SERVER_ERROR_PATTERNS = (
 )
 
 
+def provider_error_chain(error: BaseException | str) -> Iterator[BaseException]:
+    """Visit explicit causes once, including errors wrapped by an SDK or policy."""
+    seen: set[int] = set()
+    while isinstance(error, BaseException) and id(error) not in seen:
+        seen.add(id(error))
+        yield error
+        if error.__cause__ is None:
+            break
+        error = error.__cause__
+
+
+def provider_http_status(error: BaseException | str) -> int | None:
+    """Keep provider HTTP errors recognizable after a policy abort wraps them."""
+    for cause in provider_error_chain(error):
+        response = getattr(cause, "response", None)
+        for status in (
+            getattr(response, "status_code", None),
+            getattr(response, "status", None),
+            getattr(cause, "status_code", None),
+            getattr(cause, "code", None),
+        ):
+            if isinstance(status, int) and 100 <= status <= 599:
+                return status
+    return None
+
+
+def classify_provider_error(error: Exception | str, detail: str | None = None) -> ErrorType:
+    """Prefer an HTTP response status to ambiguous text from the upstream service."""
+    status = provider_http_status(error)
+    if status is not None:
+        if status == 429:
+            return ErrorType.RATE_LIMIT
+        if status in (408, 504):
+            return ErrorType.TIMEOUT
+        if 500 <= status < 600:
+            return ErrorType.NETWORK
+        if status in (401, 403):
+            return ErrorType.AUTH
+        if status == 402:
+            return ErrorType.BILLING
+        if status == 400:
+            return ErrorType.BAD_REQUEST
+    return classify_error(detail or str(error))
+
+
 def classify_error(error_text: str, return_code: int = -1) -> ErrorType:
     """Classify an error based on error text and return code.
 
@@ -139,6 +194,26 @@ def classify_error(error_text: str, return_code: int = -1) -> ErrorType:
 
     error_lower = error_text.lower() if error_text else ""
 
+    if "openrouter_schema_unsupported:" in error_lower:
+        return ErrorType.SCHEMA_UNSUPPORTED
+    if "openrouter_bad_request:" in error_lower:
+        return ErrorType.BAD_REQUEST
+    if "codex compatibility record unavailable" in error_lower:
+        return ErrorType.RECORD_UNAVAILABLE
+    if "codex" in error_lower and (
+        "compatibility record" in error_lower or "requires a qualified cli version" in error_lower
+    ):
+        return ErrorType.COMPATIBILITY
+    if any(
+        text in error_lower
+        for text in (
+            "claude unsupported subscription gateway auth source",
+            "claude unsupported gateway auth source",
+            "claude contradictory api key and oauth auth sources",
+            "claude unsupported backend selector",
+        )
+    ):
+        return ErrorType.CONFIGURATION
     if "empty_response:" in error_lower:
         return ErrorType.EMPTY_RESPONSE
     if any(

@@ -177,8 +177,9 @@ async def test_reviewer_internal_critique_uses_system_boundary_without_final_sch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runtime", ["default", "bounded"])
-@pytest.mark.parametrize("structured", [True, False])
-@pytest.mark.parametrize("first_failure", ["invalid", "transport"])
+@pytest.mark.parametrize(
+    ("structured", "first_failure"), [(True, "invalid"), (False, "invalid"), (True, "unsupported")]
+)
 async def test_review_synthesis_boundary_survives_structured_inline_and_retries(
     runtime, structured, first_failure
 ):
@@ -186,7 +187,7 @@ async def test_review_synthesis_boundary_survives_structured_inline_and_retries(
     initial = (
         "not valid JSON"
         if first_failure == "invalid"
-        else RuntimeError("Synthetic transport interruption")
+        else RuntimeError("openrouter_schema_unsupported: HTTP 400")
     )
     provider = ScriptedProvider([initial, json.dumps(expected)], structured=structured)
     orch = runner(provider, runtime)
@@ -204,7 +205,7 @@ async def test_review_synthesis_boundary_survives_structured_inline_and_retries(
         assert "return items[0]" in request.messages[1].content
     assert bool(provider.requests[0].structured_output) is structured
     assert bool(provider.requests[-1].structured_output) is (
-        structured and first_failure != "transport"
+        structured and first_failure != "unsupported"
     )
     if first_failure == "invalid":
         assert "Failed to parse JSON." in provider.requests[1].messages[1].content
@@ -341,7 +342,6 @@ async def test_validated_json_draft_fallback_stays_degraded_without_semantic_fil
             draft,
             "Internal critique retained.",
             RuntimeError("Synthetic failure"),
-            RuntimeError("Synthetic failure"),
         ]
     )
     orch = runner(provider)
@@ -351,7 +351,7 @@ async def test_validated_json_draft_fallback_stays_degraded_without_semantic_fil
     assert result.drafts == {"openrouter": draft}
     assert result.critique == "Internal critique retained."
     assert result.execution_plan["degraded_output"]["source"] == "draft"
-    assert result.synthesis_attempts == 2
+    assert result.synthesis_attempts == 1
     assert result.validation_errors
 
 
@@ -405,3 +405,16 @@ async def test_review_phase_gate_requires_both_builtin_identity_fields(schema_na
     assert "Schema (JSON):" in provider.requests[0].messages[1].content
     assert all("Prepared coverage metadata" not in r.messages[1].content for r in provider.requests)
     assert "fallible" not in provider.requests[1].messages[0].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [True, False])
+@pytest.mark.parametrize(
+    "detail", ["Synthetic transport interruption", "openrouter_bad_request: HTTP 400"]
+)
+async def test_openrouter_does_not_change_schema_mode_on_unrelated_failure(structured, detail):
+    provider = ScriptedProvider([RuntimeError(detail)], structured=structured)
+    orch = runner(provider)
+    with pytest.raises(RuntimeError, match=detail):
+        await orch._run_synthesis({"openrouter": "draft"}, "critique")
+    assert len(provider.requests) == 1

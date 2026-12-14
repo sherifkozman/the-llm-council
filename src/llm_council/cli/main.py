@@ -727,6 +727,20 @@ def run(
             help="Provider timeout in seconds (10-3600; default 120). Vertex retries share it.",
         ),
     ] = None,
+    max_provider_calls: Annotated[
+        int | None,
+        typer.Option(
+            "--max-provider-calls",
+            min=1,
+            help="Maximum adapter generation calls including retries and repairs.",
+        ),
+    ] = None,
+    overall_timeout: Annotated[
+        int | None,
+        typer.Option(
+            "--overall-timeout", min=1, help="Seconds across all phases, plus cancellation cleanup."
+        ),
+    ] = None,
     temperature: Annotated[
         float | None,
         typer.Option("--temperature", help="Model temperature (0.0-2.0)"),
@@ -1004,6 +1018,8 @@ def run(
             providers=provider_list,
             models=model_list,
             timeout=effective_timeout,
+            max_provider_calls=max_provider_calls,
+            overall_timeout=overall_timeout,
             max_retries=max_retries,
             enable_artifact_store=not no_artifacts,
             enable_health_check=False,

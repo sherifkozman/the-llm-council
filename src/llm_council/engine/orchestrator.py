@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import re
 import sys
 import time
@@ -68,7 +69,9 @@ from llm_council.providers.base import (
     ReasoningConfig,
     StructuredOutputConfig,
     classify_error,
+    classify_provider_error,
     ensure_text_response,
+    provider_http_status,
 )
 from llm_council.providers.compiler import compile_request_for_provider
 from llm_council.providers.concurrency import provider_call_slot
@@ -347,6 +350,8 @@ class OrchestratorConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     timeout: int = Field(default=120, ge=10, le=3600, description="Timeout per provider call.")
+    max_provider_calls: int | None = Field(default=None, ge=1)
+    overall_timeout: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     max_retries: int = Field(default=3, ge=1, le=10, description="Max synthesis retries.")
     summary_tier: SummaryTier = Field(
         default=SummaryTier.ACTIONS, description="Desired summarization depth."
@@ -587,6 +592,10 @@ class CouncilResult(BaseModel):
         return self
 
 
+class _CallLimitReachedError(RuntimeError):
+    """The caller's shared dispatch allowance has been used."""
+
+
 class _CouncilRunCancelled(asyncio.CancelledError):
     """Carry the settled result until the CLI reaches an asyncio Task boundary."""
 
@@ -638,9 +647,11 @@ class Orchestrator:
         self._resolved_model_overrides: dict[str, str] = {}
         self._execution_plan: dict[str, Any] | None = None
         self._artifact_store: ArtifactStore | None = None
+        self._run_deadline: float | None = None
         self._degradation_policy: DegradationPolicy | None = None
         self._health_report: HealthReport | None = None
         self._run_id: str | None = None
+        self._heartbeat: asyncio.TimerHandle | None = None
         self._phase_context_override: str | None = None
         self._prepared_reference_context: str | None = None
         self._prepared_context_prefix: str = ""
@@ -669,8 +680,24 @@ class Orchestrator:
     async def run(self, task: str, subagent: str) -> CouncilResult:
         """Finalize every exit, while preserving cancellation for library callers."""
         started = time.monotonic()
+        self._run_deadline = (
+            started + self._config.overall_timeout if self._config.overall_timeout else None
+        )
         try:
-            result = await self._run(task, subagent)
+            if self._config.overall_timeout is None:
+                result = await self._run(task, subagent)
+            else:
+                result = await asyncio.wait_for(
+                    self._run(task, subagent), self._config.overall_timeout
+                )
+        except asyncio.TimeoutError as exc:
+            expired = (
+                self._config.overall_timeout is not None
+                and time.monotonic() - started >= self._config.overall_timeout
+            )
+            result = self._interrupted_result(
+                "Council overall timeout expired." if expired else str(exc), started
+            )
         except asyncio.CancelledError as exc:
             result = self._interrupted_result("Council run cancelled.", started, cancelled=True)
             self._finish_run(result)
@@ -699,10 +726,65 @@ class Orchestrator:
             cost_estimate=self._build_cost_estimate(),
         )
 
+    def _schedule_heartbeat(self) -> None:
+        def renew() -> None:
+            if self._artifact_store and self._run_id:
+                try:
+                    self._artifact_store.heartbeat(self._run_id)
+                except Exception as exc:
+                    self._record_persistence_error("heartbeat", exc)
+                self._schedule_heartbeat()
+
+        self._heartbeat = asyncio.get_running_loop().call_later(60, renew)
+
     def _finish_run(self, result: CouncilResult) -> None:
+        if self._heartbeat is not None:
+            self._heartbeat.cancel()
+            self._heartbeat = None
         result.run_id = self._run_id
         self._execution_plan = result.execution_plan or {}
         self._execution_plan.setdefault("runtime_identity", runtime_identity())
+        caller = os.getenv("LLM_COUNCIL_CALLER")
+        if caller not in {"codex", "claude", "shell", "orca"}:
+            caller = (
+                "claude"
+                if os.getenv("CLAUDECODE")
+                else "codex"
+                if os.getenv("CODEX_THREAD_ID")
+                else "unknown"
+            )
+        plan = self._execution_plan
+        received = sum(bool(text.strip()) for text in (result.drafts or {}).values())
+        plan["execution_summary"] = {
+            "caller": caller,
+            "host": "orca" if os.getenv("ORCA_TERMINAL_HANDLE") else "unknown",
+            "drafts_requested": len(self._provider_names),
+            "drafts_received": received,
+            "critique_received": bool(result.critique),
+            "validation_errors": len(result.validation_errors or []),
+            "retries": self._executed_retries,
+            "duration_ms": result.duration_ms,
+            "phase_stops": plan.get("phase_stops", {}),
+            "remaining_calls": self._config.max_provider_calls
+            - sum(self._cost_started_calls.values())
+            if self._config.max_provider_calls is not None
+            else None,
+            "stop_reason": (
+                "overall_timeout"
+                if result.error == "Council overall timeout expired."
+                else "call_limit"
+                if "call_limit" in plan.get("phase_stops", {}).values()
+                else "cancelled"
+                if result.execution_status == "cancelled"
+                else "completed"
+                if result.success
+                else "no_drafts"
+                if not received
+                else "validation"
+                if result.validation_errors
+                else "incomplete"
+            ),
+        }
         self._store_execution_manifest("settled", result.execution_status)
         result.execution_plan = self._execution_plan
         classified = CouncilResult.model_validate(result.model_dump())
@@ -710,7 +792,11 @@ class Orchestrator:
         result.degradation_report = classified.degradation_report
         if self._artifact_store and self._run_id:
             try:
-                self._artifact_store.complete_run(self._run_id, status=result.execution_status)
+                if (
+                    self._artifact_store.complete_run(self._run_id, status=result.execution_status)
+                    is False
+                ):
+                    raise RuntimeError("Ledger did not accept the terminal status")
                 if self._execution_plan is not None:
                     self._execution_plan.setdefault("persistence", {})["ledger_finalized"] = True
             except Exception as exc:
@@ -742,6 +828,7 @@ class Orchestrator:
                     "adapter_started",
                     "error_type",
                     "error_category",
+                    "duration_ms",
                 ),
             )
             wait_ms = attempt.get("pre_start_wait_ms")
@@ -793,6 +880,7 @@ class Orchestrator:
                 ),
             ),
             "provider_attempts": attempts,
+            "execution_summary": plan.get("execution_summary", {}),
             "artifact_occurrences": [
                 fields(item, ("artifact_id", "phase", "provider"))
                 for item in plan.get("artifact_occurrences", [])
@@ -929,6 +1017,7 @@ class Orchestrator:
                     budget_tokens=4000,
                 )
                 self._run_id = run_record.run_id
+                self._schedule_heartbeat()
                 self._store_execution_manifest("started")
             except Exception as exc:
                 self._record_persistence_error("create_run", exc)
@@ -985,8 +1074,10 @@ class Orchestrator:
                 )
             # Decide containment after all parallel drafts settle. A whole-file
             # peer must not restore raw files discarded by a chunked peer.
-            if any(handoff.get("findings") for handoff in self._draft_handoffs.values()):
+            if any(self._draft_handoffs.get(name, {}).get("findings") for name in drafts):
                 self._phase_context_override = self._reference_context_blocks()[0]
+            else:
+                self._phase_context_override = None
 
             # Store drafts as artifacts if enabled
             for provider_name, draft_text in drafts.items():
@@ -1184,6 +1275,7 @@ class Orchestrator:
             if prompt_meta.get("over_budget"):
                 skipped_over_budget = True
                 if self._execution_plan is not None:
+                    self._execution_plan.setdefault("phase_stops", {})["critique"] = "input_budget"
                     self._execution_plan.setdefault("warnings", []).append(
                         f"{provider_name} critique was skipped because the prompt remained "
                         "above its effective bounded budget after compaction."
@@ -1342,6 +1434,9 @@ class Orchestrator:
                         "the effective prompt budget. Use a focused file set or a longer timeout."
                     )
                     if self._execution_plan is not None:
+                        self._execution_plan.setdefault("phase_stops", {})["synthesis"] = (
+                            "input_budget"
+                        )
                         self._execution_plan.setdefault("warnings", []).append(str(last_error))
                     break
 
@@ -1397,10 +1492,22 @@ class Orchestrator:
                         remaining_providers=max(len(candidates) - provider_index - 1, 0),
                     )
                 except Exception as exc:
-                    if schema and not force_inline_schema:
+                    if (
+                        request.structured_output is not None
+                        and not force_inline_schema
+                        and not isinstance(exc, _CallLimitReachedError)
+                    ):
                         detail = self._format_exception_chain(exc)
-                        error_type = classify_error(detail)
-                        if error_type in {ErrorType.UNKNOWN, ErrorType.NETWORK}:
+                        error_type = classify_provider_error(exc, detail)
+                        if self._provider_identity(provider_name) == "openrouter":
+                            use_inline = error_type == ErrorType.SCHEMA_UNSUPPORTED
+                        else:
+                            # An HTTP failure already went through the retry policy.
+                            use_inline = provider_http_status(exc) is None and error_type in {
+                                ErrorType.UNKNOWN,
+                                ErrorType.NETWORK,
+                            }
+                        if use_inline:
                             force_inline_schema = True
                             if self._execution_plan is not None:
                                 self._execution_plan.setdefault("warnings", []).append(
@@ -1496,16 +1603,7 @@ class Orchestrator:
             )
             for index, chunk in enumerate(chunk_plan["chunks"], start=1):
                 chunk_context = self._render_file_context(chunk_plan["prefix"], chunk)
-                chunk_user_prompt = self._format_draft_prompt_with_context(
-                    self._task, chunk_context
-                )
-                chunk_user_prompt += (
-                    "\n\nChunking mode constraints:\n"
-                    "- Cover only the files in this slice.\n"
-                    "- Do not repeat generic package-level conclusions across chunks.\n"
-                    "- Return at most 5 concrete findings and keep the response under 450 words.\n"
-                    "- Prefer terse bullets with direct evidence over narrative prose.\n"
-                )
+                chunk_user_prompt = self._chunk_prompt(chunk_context)
                 chunk_request = request.model_copy(
                     update={
                         "messages": [
@@ -1517,6 +1615,7 @@ class Orchestrator:
                             if self._config.max_tokens is not None
                             else request.max_tokens
                             if keep_chunk_budget
+                            or self._config.runtime_profile != RuntimeProfile.BOUNDED
                             else min(
                                 request.max_tokens or _CHUNKED_DRAFT_MAX_TOKENS,
                                 _CHUNKED_DRAFT_MAX_TOKENS,
@@ -1677,7 +1776,9 @@ class Orchestrator:
                 deadline = (
                     vertex_deadline if vertex_deadline is not None else time.monotonic() + timeout
                 )
-                queue_timeout = timeout
+                if self._run_deadline is not None:
+                    deadline = min(deadline, self._run_deadline)
+                queue_timeout = min(timeout, max(0.0, deadline - queued_at))
                 if is_vertex:
                     queue_timeout = min(_VERTEX_QUEUE_TIMEOUT_SECONDS, max(deadline - queued_at, 0))
 
@@ -1710,6 +1811,17 @@ class Orchestrator:
                             attempt_request = request.model_copy(
                                 update={"timeout_seconds": remaining}
                             )
+                            # Check and charge without yielding, so parallel drafts share the cap.
+                            limit = self._config.max_provider_calls
+                            if (
+                                limit is not None
+                                and sum(self._cost_started_calls.values()) >= limit
+                            ):
+                                if self._execution_plan is not None:
+                                    self._execution_plan.setdefault("phase_stops", {})[
+                                        phase or "call"
+                                    ] = "call_limit"
+                                raise _CallLimitReachedError("Council provider call limit reached")
                             if phase == "synthesis":
                                 self._synthesis_calls += 1
                             if started_calls:
@@ -1834,12 +1946,16 @@ class Orchestrator:
                 attempt_record["status"] = "failed"
                 attempt_record["error_type"] = type(exc).__name__
                 error_detail = self._format_exception_chain(exc)
+                if isinstance(exc, _CallLimitReachedError):
+                    attempt_record["error_category"] = "call_limit"
+                    self._provider_init_errors[provider_name] = error_detail
+                    raise
                 if cleanup_incomplete:
                     self._provider_init_errors[provider_name] = (
                         f"{error_detail}; provider cleanup incomplete"
                     )
                     raise
-                error_type = classify_error(error_detail)
+                error_type = classify_provider_error(exc, error_detail)
                 local_wait_error: TimeoutError | None = None
                 if error_type == ErrorType.TIMEOUT and not attempt_record["adapter_started"]:
                     stopped_at = attempt_stopped_at or time.monotonic()
@@ -1885,15 +2001,25 @@ class Orchestrator:
                         if remaining_providers is not None
                         else len(self._providers) - len(self._provider_init_errors) - 1
                     )
+                    retry_until = self._run_deadline
+                    if vertex_deadline is not None:
+                        latest = vertex_deadline - _VERTEX_MIN_RETRY_SECONDS
+                        retry_until = (
+                            min(latest, retry_until) if retry_until is not None else latest
+                        )
+                    call_limit = self._config.max_provider_calls
+                    if (
+                        call_limit is not None
+                        and sum(self._cost_started_calls.values()) >= call_limit
+                    ):
+                        retry_until = 0.0
                     decision = self._degradation_policy.decide(
                         provider=provider_name,
                         error=local_wait_error or exc,
                         phase=phase or "call",
                         remaining_providers=remaining,
                         retry_delay_budget_seconds=(
-                            vertex_deadline - time.monotonic() - _VERTEX_MIN_RETRY_SECONDS
-                            if vertex_deadline is not None
-                            else None
+                            retry_until - time.monotonic() if retry_until is not None else None
                         ),
                     )
 
@@ -1917,6 +2043,8 @@ class Orchestrator:
                 if local_wait_error is not None:
                     raise local_wait_error from exc
                 raise
+            finally:
+                attempt_record["duration_ms"] = round((time.monotonic() - queued_at) * 1000)
 
     def _prepare_run(self, subagent: str) -> None:
         """Resolve subagent mode, schema, providers, and runtime overrides for a run."""
@@ -3054,10 +3182,19 @@ class Orchestrator:
         if self._execution_plan is not None:
             self._execution_plan["context_preparation"] = dict(self._prepared_context_metadata)
 
+    def _chunk_prompt(self, context: str) -> str:
+        return self._format_draft_prompt_with_context(self._task or "", context) + (
+            "\n\nChunking mode constraints:\n"
+            "- Cover only the files in this slice. Flag dependencies on other files.\n"
+            "- Do not repeat generic package-level conclusions across chunks.\n"
+            "- Return at most 5 concrete findings and keep the response under 450 words.\n"
+            "- Prefer terse bullets with direct evidence over narrative prose.\n"
+        )
+
     def _draft_budget_decision(
         self, provider_name: str, system_prompt: str, user_prompt: str
     ) -> dict[str, Any]:
-        """Compute the central chunking decision for bounded review drafts."""
+        """Compute the central chunking decision for review drafts."""
 
         budget = self._provider_budget(provider_name)
         phase_timeout = self._provider_request_timeout_seconds("draft", provider_name=provider_name)
@@ -3089,9 +3226,37 @@ class Orchestrator:
             min(_CHUNKING_TARGET_CHARS, math.ceil(total_block_chars / max(minimum_chunk_count, 1))),
         )
         chunks = self._chunk_file_context_blocks(blocks, target_chars=chunk_target_chars)
+        blocked = False
+        if (
+            self._is_review_workload()
+            and blocks
+            and forced_reason != "none"
+            and self._config.runtime_profile != RuntimeProfile.BOUNDED
+        ):
+            # Check the final prompt including repeated instructions and shared context.
+            # Avoid multiplying default review calls for arbitrarily large file sets.
+            while True:
+                if len(chunks) > 8:
+                    blocked = True
+                    break
+                if all(
+                    not self._phase_budget_status(
+                        provider_name,
+                        "draft",
+                        system_prompt,
+                        self._chunk_prompt(self._render_file_context(prefix, chunk)),
+                    )["over_budget"]
+                    for chunk in chunks
+                ):
+                    break
+                if chunk_target_chars <= 4000:
+                    blocked = True
+                    break
+                chunk_target_chars = max(4000, chunk_target_chars * 3 // 4)
+                chunks = self._chunk_file_context_blocks(blocks, target_chars=chunk_target_chars)
         should_chunk = (
             self._is_review_workload()
-            and self._config.runtime_profile == RuntimeProfile.BOUNDED
+            and (self._config.runtime_profile == RuntimeProfile.BOUNDED or forced_reason != "none")
             and bool(blocks)
             and (
                 forced_reason != "none"
@@ -3118,7 +3283,11 @@ class Orchestrator:
                 f"'{self._provider_identity(provider_name)}'."
             )
         return {
-            "strategy": "chunked_context" if should_chunk else "single_run",
+            "strategy": "input_budget"
+            if blocked
+            else "chunked_context"
+            if should_chunk
+            else "single_run",
             "provider": provider_name,
             "provider_identity": self._provider_identity(provider_name),
             "budget_source": budget["budget_source"],
@@ -3735,8 +3904,15 @@ class Orchestrator:
             ]
         if not segments:
             segments = [segment.strip() for segment in content.split("\n\n") if segment.strip()]
-        if len(segments) <= 1:
+        if len(segments) <= 1 and self._config.runtime_profile == RuntimeProfile.BOUNDED:
             return [(path, content)]
+        if len(segments) <= 1 or any(len(segment) > target_chars for segment in segments):
+            # Preserve uninterrupted source exactly, including whitespace.
+            width = max(1, target_chars - 2 * len(path) - 64)
+            return [
+                (f"{path}#part-{i + 1}", content[start : start + width])
+                for i, start in enumerate(range(0, len(content), width))
+            ] or [(path, content)]
 
         parts: list[tuple[str, str]] = []
         current_parts: list[str] = []
@@ -3768,6 +3944,12 @@ class Orchestrator:
             }
             if decision["warnings"]:
                 self._execution_plan.setdefault("warnings", []).extend(decision["warnings"])
+        if decision["strategy"] == "input_budget":
+            if self._execution_plan is not None:
+                self._execution_plan.setdefault("phase_stops", {})["draft"] = "input_budget"
+            raise ValueError(
+                "Draft input exceeds the default review budget of eight slices. Narrow the file set or shared context."
+            )
         if decision["strategy"] != "chunked_context":
             return None
         return decision

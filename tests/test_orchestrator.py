@@ -81,7 +81,7 @@ class FlakyStructuredProvider(CaptureProvider):
         self.last_request = request
         self.requests.append(request)
         if request.structured_output is not None:
-            raise RuntimeError("The operation did not complete (read) (_ssl.c:2588)")
+            raise RuntimeError("openrouter_schema_unsupported: HTTP 400")
         return GenerateResponse(text='{"ok": true}')
 
 
@@ -1761,8 +1761,8 @@ class TestOrchestratorRuntimeTruthfulness:
             )
 
     @pytest.mark.asyncio
-    async def test_run_synthesis_retries_without_structured_output_after_call_abort(self):
-        """Synthesis should retry in inline-schema mode when structured output transport aborts."""
+    async def test_synthesis_uses_inline_once_for_explicit_schema_rejection(self):
+        """Only an explicit schema rejection warrants changing OpenRouter output mode."""
         config = OrchestratorConfig(
             runtime_profile=RuntimeProfile.BOUNDED,
             system_context=build_file_system_context(),
@@ -1787,7 +1787,7 @@ class TestOrchestratorRuntimeTruthfulness:
         result, attempts = await orch._run_synthesis({"openrouter": "draft text"}, "critique text")
 
         assert result.ok is True
-        assert attempts >= 2
+        assert attempts == len(provider.requests) == 2
         assert provider.requests[0].structured_output is not None
         assert provider.requests[-1].structured_output is None
         assert "Schema is enforced separately" not in provider.requests[-1].messages[1].content
@@ -2599,3 +2599,87 @@ async def test_bounded_chunked_openrouter_glm52_preserves_limits(override, expec
     await orch._generate_draft("openrouter", provider)
     assert len(provider.requests) > 1
     assert all(request.max_tokens == expected for request in provider.requests)
+
+
+def test_default_review_honors_large_vertex_draft_decision():
+    config = OrchestratorConfig(system_context=build_file_system_context())
+    with patch("llm_council.engine.orchestrator.get_registry"):
+        orch = Orchestrator(providers=["vertex-ai"], config=config)
+    orch._subagent_name = "critic"
+    orch._task = "Review the files."
+    orch._prepare_run("critic")
+    decision = orch._execution_plan["preflight_estimate"]["provider_decisions"]["vertex-ai"]
+    assert decision["forced_reason"] == "size"
+    assert decision["strategy"] == "chunked_context"
+    assert decision["chunk_count"] >= 2
+
+
+@pytest.mark.asyncio
+async def test_default_review_refuses_unbounded_chunk_count():
+    config = OrchestratorConfig(
+        mode="review", system_context=build_file_system_context(file_count=20)
+    )
+    provider = CaptureProvider()
+    with patch("llm_council.engine.orchestrator.get_registry"):
+        orch = Orchestrator(providers=["vertex-ai"], config=config)
+    orch._task = "Review the files."
+    orch._subagent_name = "critic"
+    orch._prepare_run("critic")
+    with pytest.raises(ValueError, match="eight slices"):
+        await orch._generate_draft("vertex-ai", provider)
+    assert not provider.requests
+
+
+@pytest.mark.asyncio
+async def test_retry_wait_cannot_exhaust_overall_deadline():
+    adapter = MagicMock()
+    adapter.generate = AsyncMock(side_effect=TimeoutError("upstream timed out"))
+    with patch("llm_council.engine.orchestrator.get_registry") as registry:
+        registry.return_value.get_provider.return_value = adapter
+        orch = Orchestrator(
+            providers=["mock"],
+            config=OrchestratorConfig(overall_timeout=0.5, enable_artifacts=False),
+        )
+
+    async def run_case(task, subagent):
+        return await orch._call_provider(
+            "mock", adapter, GenerateRequest(prompt="synthetic"), remaining_providers=2
+        )
+
+    with (
+        patch.object(orch, "_run", run_case),
+        patch("asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
+        result = await orch.run("synthetic", "critic")
+    assert not result.success
+    sleep.assert_not_awaited()
+    adapter.generate.assert_awaited_once()
+    assert adapter.generate.await_args.args[0].timeout_seconds <= 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["direct", "status_code", "code"])
+async def test_503_cannot_bypass_retry_after_via_inline_schema(source):
+    provider = FlakyStructuredProvider()
+    overloaded = RuntimeError("server overloaded")
+    if source == "direct":
+        overloaded.response = SimpleNamespace(status_code=503, headers={"Retry-After": "120"})
+    else:
+        original = RuntimeError("server overloaded")
+        setattr(original, source, 503)
+        overloaded.__cause__ = original
+    provider.generate = AsyncMock(side_effect=overloaded)
+    with patch("llm_council.engine.orchestrator.get_registry") as registry:
+        registry.return_value.get_provider.return_value = provider
+        orch = Orchestrator(
+            providers=["vertex-ai"], config=OrchestratorConfig(enable_artifacts=False)
+        )
+    orch._task = "synthetic"
+    orch._subagent_name = "critic"
+    orch._prepare_run("critic")
+    if source != "direct":
+        orch._degradation_policy._max_retries = 0
+    orch._schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+    with pytest.raises(RuntimeError, match="overloaded|All providers exhausted"):
+        await orch._run_synthesis({"vertex-ai": "draft"}, "critique")
+    provider.generate.assert_awaited_once()
