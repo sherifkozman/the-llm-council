@@ -168,8 +168,8 @@ class ProviderRegistry:
 
         # Compatibility with older `importlib_metadata` styles that return a mapping.
         if isinstance(entry_points, dict):
-            result = entry_points.get(group, [])
-            return result
+            groups: dict[str, Iterable[Any]] = entry_points
+            return groups.get(group, [])
 
         return []
 
