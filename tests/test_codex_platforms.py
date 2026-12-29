@@ -211,3 +211,63 @@ def test_windows_environment_keeps_only_os_bootstrap_and_isolated_user_paths(tmp
     assert env["USERPROFILE"] == str(tmp_path)
     assert env["APPDATA"].startswith(str(tmp_path))
     assert "SECRET_TOKEN" not in env
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["exec_command", "apply_patch"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "wrong-tool",
+        "extra",
+        "missing",
+        "no-rejection",
+        "truncated",
+        "error-before",
+        "error-after",
+        "no-start",
+        "wrong-answer",
+    ],
+)
+async def test_native_negative_case_requires_exact_rejection(tool, fault):
+    import asyncio
+    from contextlib import nullcontext
+
+    from codex_native_rejection import require_rejection
+
+    marker = {"type": "item.completed", "item": {"id": "item_0", "type": "tool_call", "tool": tool}}
+    lines = [
+        {"type": "turn.started"},
+        marker,
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "FINAL"}},
+        {"type": "turn.completed"},
+    ]
+    if fault == "wrong-tool":
+        marker["item"]["tool"] = "other"
+    elif fault == "extra":
+        lines.insert(2, marker)
+    elif fault == "missing":
+        lines.remove(marker)
+    elif fault == "error-before":
+        lines.insert(1, {"type": "error", "message": "unexpected"})
+    elif fault == "error-after":
+        lines.insert(2, {"type": "error", "message": "unexpected"})
+    elif fault == "no-start":
+        lines.pop(0)
+    elif fault == "wrong-answer":
+        lines[2]["item"]["text"] = "wrong"
+    elif fault == "truncated":
+        lines.pop()
+
+    async def generate():
+        if fault == "no-rejection":
+            return
+        stream = asyncio.StreamReader()
+        for event in lines:
+            stream.feed_data((json.dumps(event) + "\n").encode())
+        stream.feed_eof()
+        await codex._read_codex_stdout(stream, codex._LiveCodexState())
+
+    with pytest.raises(AssertionError) if fault else nullcontext():
+        await require_rejection(generate, tool, "FINAL")

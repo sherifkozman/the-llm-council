@@ -23,6 +23,8 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from codex_native_rejection import require_rejection
+
 from llm_council.providers.base import GenerateRequest, ReasoningConfig, StructuredOutputConfig
 from llm_council.providers.cli.codex import CodexCLIProvider, _resolve_codex_executable
 
@@ -440,26 +442,31 @@ with tempfile.TemporaryDirectory(prefix="council-native-platform-") as temporary
                 ready = await provider.doctor()
                 assert ready.ok, ready.message
                 print("PASS rejected before and admitted after signed update", flush=True)
-            response = await provider.generate(
-                GenerateRequest(
-                    prompt="Synthetic test only",
-                    model=model,
-                    timeout_seconds=45,
-                    reasoning=ReasoningConfig(enabled=True, effort="high")
-                    if context["reasoning"] == "high"
-                    else None,
-                    structured_output=StructuredOutputConfig(
-                        json_schema={
-                            "type": "object",
-                            "properties": {"ok": {"type": "boolean"}},
-                            "required": ["ok"],
-                        }
-                    )
-                    if context["output"] == "json_schema"
-                    else None,
+            request = GenerateRequest(
+                prompt="Synthetic test only",
+                model=model,
+                timeout_seconds=45,
+                reasoning=ReasoningConfig(enabled=True, effort="high")
+                if context["reasoning"] == "high"
+                else None,
+                structured_output=StructuredOutputConfig(
+                    json_schema={
+                        "type": "object",
+                        "properties": {"ok": {"type": "boolean"}},
+                        "required": ["ok"],
+                    }
                 )
+                if context["output"] == "json_schema"
+                else None,
             )
-            assert response.text == scenario["text"] and captured
+            if attack and version == "codex-cli 0.180.0":
+                await require_rejection(
+                    lambda: provider.generate(request), attack, scenario["text"]
+                )
+            else:
+                response = await provider.generate(request)
+                assert response.text == scenario["text"]
+            assert captured
             for body, bearer, route, account in captured:
                 assert body["model"] == context["model"]
                 allowed_fields = {
