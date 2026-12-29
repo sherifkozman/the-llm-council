@@ -2586,13 +2586,13 @@ class Orchestrator:
                 adapter = self._providers.get(provider_name)
                 model = adapter.resolve_model(None) if adapter else None
             if (
-                model == "z-ai/glm-5.2"
+                model in ("z-ai/glm-5.2", "z-ai/glm-5.3")
                 and self._reasoning
                 and self._reasoning.enabled
                 and self._reasoning.effort == "high"
                 and f"max_{phase}_tokens" not in self._config.model_fields_set
             ):
-                return max(default, 32_768)
+                return max(default, 32_768 if model == "z-ai/glm-5.2" else 16_000)
 
         if provider_name and self._provider_identity(provider_name) in {"vertex-ai", "gemini"}:
             model = self._model_override(provider_name)

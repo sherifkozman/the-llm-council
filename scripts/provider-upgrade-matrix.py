@@ -69,66 +69,110 @@ def run(command: list[str], env: dict[str, str]) -> int:
 
 def main() -> int:
     resolution = os.environ.get("COUNCIL_MATRIX_RESOLUTION", "latest")
-    if resolution not in {"lowest-direct", "latest"}:
+    if resolution not in {"lowest-direct", "latest", "locked"}:
         raise SystemExit("Invalid resolution")
 
     with tempfile.TemporaryDirectory(prefix="council-upgrade-matrix-") as temporary:
         root = Path(temporary)
-        home = root / "home"
-        home.mkdir()
-        env = {
+        inherited_env = {
             key: os.environ[key]
-            for key in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TMP", "TEMP")
+            for key in (
+                "PATH",
+                "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
+                "PATHEXT",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "PROGRAMDATA",
+                "PROCESSOR_ARCHITECTURE",
+            )
             if key in os.environ
         }
-        env.update(
-            HOME=str(home),
-            USERPROFILE=str(home),
-            UV_CACHE_DIR=str(root / "cache"),
-            PYTHONDONTWRITEBYTECODE="1",
-        )
         failures: list[tuple[str, str]] = []
-        for extra in EXTRAS:
+        for extra in ("all",) if resolution == "locked" else EXTRAS:
             print(f"::group::Python {sys.version.split()[0]} {resolution} {extra}", flush=True)
+            home = root / f"home-{extra}"
+            home.mkdir()
+            roaming = home / "AppData" / "Roaming"
+            local = home / "AppData" / "Local"
+            roaming.mkdir(parents=True)
+            local.mkdir(parents=True)
+            temp = root / f"tmp-{extra}"
+            temp.mkdir()
+            env = {
+                **inherited_env,
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "APPDATA": str(roaming),
+                "LOCALAPPDATA": str(local),
+                "UV_CACHE_DIR": str(root / f"cache-{extra}"),
+                "UV_NO_CONFIG": "1",
+                "TMPDIR": str(temp),
+                "TMP": str(temp),
+                "TEMP": str(temp),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
             venv = root / extra
             py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             dependency = ".[dev]" if extra == "base" else f".[{extra},dev]"
             report = root / f"{extra}-results.xml"
-            commands = [
-                ["uv", "venv", str(venv), "--python", sys.executable],
-                [
-                    "uv",
-                    "pip",
-                    "install",
-                    "--python",
-                    str(py),
-                    "--default-index",
-                    "https://pypi.org/simple",
-                    *(["--resolution", "lowest-direct"] if resolution == "lowest-direct" else []),
-                    "-e",
-                    dependency,
-                ],
-                ["uv", "pip", "check", "--python", str(py)],
-                ["uv", "pip", "list", "--python", str(py), "--format", "freeze"],
-                [
-                    str(py),
-                    "-m",
-                    "pytest",
-                    "-p",
-                    "no:cacheprovider",
-                    "-q",
-                    "-r",
-                    "s",
-                    f"--junitxml={report}",
-                    "tests/test_provider_sdk_wire.py",
-                    "tests/test_cli_contract.py::test_parser_error_remains_stderr_exit_two",
-                ],
+            if resolution == "locked":
+                env["UV_PROJECT_ENVIRONMENT"] = str(venv)
+                install_phases = [
+                    (
+                        "locked-sync",
+                        ["uv", "sync", "--locked", "--all-extras", "--python", sys.executable],
+                    )
+                ]
+            else:
+                install_phases = [
+                    ("venv", ["uv", "venv", str(venv), "--python", sys.executable]),
+                    (
+                        "install",
+                        [
+                            "uv",
+                            "pip",
+                            "install",
+                            "--python",
+                            str(py),
+                            "--default-index",
+                            "https://pypi.org/simple",
+                            *(
+                                ["--resolution", "lowest-direct"]
+                                if resolution == "lowest-direct"
+                                else []
+                            ),
+                            "-e",
+                            dependency,
+                        ],
+                    ),
+                ]
+            phases = [
+                *install_phases,
+                ("dependency-check", ["uv", "pip", "check", "--python", str(py)]),
+                (
+                    "resolved-versions",
+                    ["uv", "pip", "list", "--python", str(py), "--format", "freeze"],
+                ),
+                (
+                    "tests",
+                    [
+                        str(py),
+                        "-m",
+                        "pytest",
+                        "-p",
+                        "no:cacheprovider",
+                        "-q",
+                        "-r",
+                        "s",
+                        f"--junitxml={report}",
+                        "tests/test_provider_sdk_wire.py",
+                        "tests/test_cli_contract.py::test_parser_error_remains_stderr_exit_two",
+                    ],
+                ),
             ]
-            for phase, command in zip(
-                ("venv", "install", "dependency-check", "resolved-versions", "tests"),
-                commands,
-                strict=True,
-            ):
+            for phase, command in phases:
                 if run(command, env):
                     failures.append((extra, phase))
                     print(f"RESULT extra={extra} phase={phase} failed", flush=True)

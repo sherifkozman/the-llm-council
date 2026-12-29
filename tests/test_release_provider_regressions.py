@@ -106,21 +106,24 @@ def test_vertex_gemini4_default_output_budget_preserves_explicit_override():
     assert orch._phase_max_tokens(4000, phase="draft", provider_name="vertex-ai") == 5000
 
 
-def test_openrouter_glm52_high_reasoning_budget_respects_explicit_limits():
+@pytest.mark.parametrize(("model", "limit"), [("z-ai/glm-5.2", 32768), ("z-ai/glm-5.3", 16000)])
+def test_openrouter_glm_high_reasoning_budget_respects_explicit_limits(model, limit):
     orch = Orchestrator(["openrouter"], OrchestratorConfig())
-    orch._resolved_model_overrides = {"openrouter": "z-ai/glm-5.2"}
+    orch._resolved_model_overrides = {"openrouter": model}
     orch._reasoning = ReasoningConfig(enabled=True, effort="high", budget_tokens=16384)
-    assert orch._phase_max_tokens(4000, phase="draft", provider_name="openrouter") == 32768
+    for phase, default in (("draft", 4000), ("critique", 2000), ("synthesis", 8000)):
+        assert orch._phase_max_tokens(default, phase=phase, provider_name="openrouter") == limit
+    assert orch._phase_max_tokens(40000, phase="draft", provider_name="openrouter") == 40000
     orch._config.max_tokens = 5000
     assert orch._phase_max_tokens(4000, phase="draft", provider_name="openrouter") == 5000
 
     configured = Orchestrator(["openrouter"], OrchestratorConfig(max_draft_tokens=1234))
-    configured._resolved_model_overrides = {"openrouter": "z-ai/glm-5.2"}
+    configured._resolved_model_overrides = {"openrouter": model}
     configured._reasoning = orch._reasoning
     assert configured._phase_max_tokens(1234, phase="draft", provider_name="openrouter") == 1234
 
     bounded = Orchestrator(["openrouter"], OrchestratorConfig(runtime_profile="bounded"))
-    bounded._resolved_model_overrides = {"openrouter": "z-ai/glm-5.2"}
+    bounded._resolved_model_overrides = {"openrouter": model}
     bounded._reasoning = orch._reasoning
     assert bounded._phase_max_tokens(4000, phase="draft", provider_name="openrouter") == 2000
 
@@ -128,7 +131,7 @@ def test_openrouter_glm52_high_reasoning_budget_respects_explicit_limits():
     other_model._resolved_model_overrides = {"openrouter": "other/model"}
     other_model._reasoning = orch._reasoning
     assert other_model._phase_max_tokens(4000, phase="draft", provider_name="openrouter") == 4000
-    other_model._resolved_model_overrides = {"openrouter": "z-ai/glm-5.2"}
+    other_model._resolved_model_overrides = {"openrouter": model}
     other_model._reasoning = ReasoningConfig(enabled=False)
     assert other_model._phase_max_tokens(4000, phase="draft", provider_name="openrouter") == 4000
 

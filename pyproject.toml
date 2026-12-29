@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "the-llm-council"
-version = "0.11.0"
+version = "0.11.1"
 description = "Multi-LLM Council Framework for adversarial debate, cross-validation, and structured decision-making"
 readme = "README.md"
 license = "MIT"
@@ -58,7 +58,7 @@ dev = [
     "types-jsonschema>=4.0",
 ]
 anthropic = ["anthropic>=0.87.0"]
-openai = ["openai>=1.0"]
+openai = ["openai>=1.58.0"]
 gemini = [
     "google-genai>=1.52.0",
     "urllib3>=2.8.0",
@@ -108,6 +108,7 @@ include = [
     "/src",
     "/tests",
     "/compatibility",
+    "/scripts/provider-upgrade-matrix.py",
 ]
 
 [tool.ruff]
