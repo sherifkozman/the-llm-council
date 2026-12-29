@@ -1,0 +1,49 @@
+name: Provider upgrade compatibility matrix
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/provider-assurance-matrix-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  sdk:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }} / ${{ matrix.resolution }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ['3.10', '3.11', '3.12']
+        resolution: [lowest-direct, latest, locked]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: '0.13.5'
+          enable-cache: false
+      - name: Record candidate identity
+        run: >-
+          python -c "import hashlib, os, subprocess; print('commit=' + os.environ['GITHUB_SHA']);
+          print('uv.lock git-blob sha256=' + hashlib.sha256(subprocess.check_output(['git', 'show', 'HEAD:uv.lock'])).hexdigest())"
+      - name: Run synthetic provider wire and parser tests
+        env:
+          COUNCIL_MATRIX_RESOLUTION: ${{ matrix.resolution }}
+        run: python scripts/provider-upgrade-matrix.py
+      - name: Describe test boundary
+        if: always()
+        run: >-
+          echo "Synthetic tests only; installation, builds and tests have network access.
+          Environments have separate temporary home and cache directories but share the
+          runner user and checkout; they are not isolated against malicious packages.
+          Locked lanes check lockfile freshness and test all extras together.
+          Other lanes resolve floating dependencies from public PyPI.
+          Native CLIs and real provider calls are not tested."
