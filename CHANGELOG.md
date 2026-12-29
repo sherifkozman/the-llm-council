@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reasoning to 16,000 tokens per phase. Reasoning can consume the entire
   allowance before a visible answer. This change can increase cost and
   latency. Explicit limits and the bounded profile still take precedence.
+- Require OpenAI Python SDK 1.58.0 or later for the OpenAI extra. Earlier
+  versions cannot send both `max_completion_tokens` and `reasoning_effort`.
 - Refresh the repository dependency lock. Existing installations keep their
   installed versions until upgraded.
 - Check minimum-direct, latest-compatible and locked dependencies across

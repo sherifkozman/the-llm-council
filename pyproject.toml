@@ -58,7 +58,7 @@ dev = [
     "types-jsonschema>=4.0",
 ]
 anthropic = ["anthropic>=0.87.0"]
-openai = ["openai>=1.0"]
+openai = ["openai>=1.58.0"]
 gemini = [
     "google-genai>=1.52.0",
     "urllib3>=2.8.0",
