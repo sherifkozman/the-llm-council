@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 0.11.1
+
+- Raise the default output allowance for OpenRouter GLM 5.3 with high
+  reasoning to 16,000 tokens per phase. Reasoning can consume the entire
+  allowance before a visible answer. This change can increase cost and
+  latency. Explicit limits and the bounded profile still take precedence.
+- Refresh the repository dependency lock. Existing installations keep their
+  installed versions until upgraded.
+- Check minimum-direct, latest-compatible and locked dependencies across
+  Python 3.10–3.12 on Linux, macOS and Windows. The matrix requires the
+  selected synthetic provider and CLI parser tests to pass.
+- HTTPX 0.29.0 remains affected by CVE-2026-142228 and CVE-2026-142229.
+  On Python 3.10, OpenAI and Anthropic still resolve to HTTPX2 2.14.0,
+  which lacks the fixes in HTTPX2 2.18.0 and 2.18.2. The lock uses HTTPX2
+  2.18.4 on Python 3.11 and later.
+
 ## 0.10.0
 
 - Add the opt-in Antigravity CLI provider for supplementary Google drafts
